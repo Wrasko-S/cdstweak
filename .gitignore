@@ -1,0 +1,13 @@
+# Only the mod itself and its documentation are published.
+# Ignore everything, then allow the files that belong in the repository.
+/*
+!/.gitignore
+!/README.md
+!/CDSTweaks/
+
+/CDSTweaks/*
+!/CDSTweaks/enabled.txt
+!/CDSTweaks/Scripts/
+
+/CDSTweaks/Scripts/*
+!/CDSTweaks/Scripts/main.lua
