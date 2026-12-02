@@ -1862,12 +1862,13 @@ menu.render = function()
     return table.concat(out, "\n")
 end
 
--- Menyvalgene lagres i innstillinger.txt ved siden av denne filen
-local settingsPath = nil
+-- Menyvalgene lagres i settings.txt ved siden av denne filen. Til og med v0.27 het den innstillinger.txt:
+-- finnes ikke settings.txt, leses den gamle filen (den blir liggende urørt).
+local settingsPath, oldSettingsPath = nil, nil
 pcall(function()
     local src = debug.getinfo(1, "S").source
     local dir = src and src:gsub("^@", ""):match("^(.*[/\\])")
-    if dir then settingsPath = dir .. "innstillinger.txt" end
+    if dir then settingsPath, oldSettingsPath = dir .. "settings.txt", dir .. "innstillinger.txt" end
 end)
 
 local function saveSettings()
@@ -1882,7 +1883,12 @@ end
 
 local function loadSettings()
     if not settingsPath then log("Fant ikke modmappen, så menyvalg lagres ikke."); return end
-    local f = io.open(settingsPath, "r")
+    local path = settingsPath
+    local f = io.open(path, "r")
+    if not f then
+        path = oldSettingsPath
+        f = io.open(path, "r")
+    end
     if not f then return end -- ingen lagrede valg ennå
     local saved = {}
     for l in f:lines() do
@@ -1901,7 +1907,7 @@ local function loadSettings()
             end
         end
     end
-    log("Innstillinger lest fra " .. settingsPath)
+    log("Innstillinger lest fra " .. path)
 end
 loadSettings()
 

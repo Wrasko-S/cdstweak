@@ -92,8 +92,8 @@ while driving. UE4SS may also use F10 for its console. You can't crush while sit
 
 ## Settings
 
-Most menu choices are saved in `Scripts\innstillinger.txt` (Norwegian for "settings"). They replace the defaults
-at the top of `Scripts\main.lua`. Delete `innstillinger.txt` while the game is closed to reset them. The sales
+Most menu choices are saved in `Scripts\settings.txt`. They replace the defaults at the top of
+`Scripts\main.lua`. Delete `settings.txt` while the game is closed to reset them. The sales
 boost and the status text's on/off state are not saved. The code comments and most log messages are in Norwegian.
 
 ## Troubleshooting
