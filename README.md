@@ -37,7 +37,7 @@ holds back 30% of warranty sales until the warranty ends (see the bank app).
 
 **Crushing (F8)** removes every car on the transporter while it stays parked at the dealership. Each car gives
 the trophy type chosen in the menu (Common, Silver, Gold or Diamond, or none), and the game's normal trophy
-price is paid. A type can only be used when it is unlocked for that car model: 10, 25 or 50 crushed cars of the
+price is paid. The trophies appear straight in your inventory. A type can only be used when it is unlocked for that car model: 10, 25 or 50 crushed cars of the
 model for Silver, Gold or Diamond, the same as at the crusher. Everything is checked before anything happens:
 that you own every car, that none is sold, listed or a wreck, and that you can afford all the trophies. Then the
 transporter, its trailer and the cars disappear for 5 minutes (can be changed in the menu) while the load is
