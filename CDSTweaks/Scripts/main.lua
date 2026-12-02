@@ -3,8 +3,8 @@
   https://wrasko.com
   Krever UE4SS v4.0.0. Se README.md for installasjon, taster og advarsler.
 
-  Ta sikkerhetskopi av lagringene først. Modden kan lage annonser og godta salg.
-  Auto-utlegging og autosalg er AV til du slår dem på.
+  Ta sikkerhetskopi av lagringene først. Modden kan lage annonser, godta salg, bruke penger i spillet
+  og fjerne biler for godt. Auto-utlegging og autosalg er AV til du slår dem på. F8 må bekreftes.
 
   Regler for endringer i koden:
   - Alt arbeid skal kjøres på spilltråden (every og onKey). Ikke bruk LoopAsync eller ExecuteWithDelay.
@@ -24,6 +24,7 @@ local Config = {
     BonanzaEkstraMaksKunder = 4,
     BonanzaVarighetMinutter = 10,   -- ekte minutter
 
+    KnusTast                = Key.F8, -- skrot alle bilene på transporteren (må bekreftes)
 
     VisStatuslinje          = true,
     StatusTast              = Key.F6, -- skjul/vis statuslinja
@@ -35,7 +36,7 @@ local Config = {
 
 ------------------------------------------------------------------
 local MOD_NAME = "Wrasko Tweaks"
-local VERSION = "0.24"
+local VERSION = "0.27"
 local TAG = "[CDSTweaks] "
 local function log(msg) print(TAG .. tostring(msg) .. "\n") end
 
@@ -231,6 +232,19 @@ local function isVehicle(a)
     if VehicleBaseClass and VehicleBaseClass:IsValid() then return a:IsA(VehicleBaseClass) end
     return false -- ukjent: regn den aldri som en bil
 end
+
+-- F8 = skrot lasset på transporteren. Koden ligger lenger ned.
+local crushTest = nil
+local crushJob = nil -- satt mens skrotingen pågår
+
+onKey(Config.KnusTast, "F8", function()
+    if not crushTest then return end
+    local ok, err = pcall(crushTest)
+    if not ok then
+        log("SKROT feil: " .. tostring(err))
+        flash("Scrapping error. Check the game and UE4SS.log.", 8)
+    end
+end)
 
 ------------------------------------------------------------------
 -- HURTIGTASTER OG LØKKE
@@ -945,6 +959,11 @@ local function autoListCheck()
     if not AutoList.AutoUtlegging or autoState.blocked then autoState.key = nil; return end
     local gm, eco = FindFirstOf("BP_GameMode_C"), FindFirstOf("BP_EconomySystem_C")
     if not (gm and gm:IsValid() and eco and eco:IsValid()) then autoState.key = nil; return end
+    if crushJob then
+        autoState.key, autoState.status = nil, "waiting: scrapping cars"
+        autoNote("venter: biler skrotes")
+        return
+    end
     if gameMenuOpen() then
         autoState.key, autoState.status = nil, "waiting: game menu open"
         autoNote("venter: musepekeren vises (en av spillets menyer er trolig åpen)")
@@ -986,20 +1005,628 @@ every(10000, "Auto-løkke", function()
     if not ok then autoState.key, autoState.status = nil, "error, see UE4SS.log"; autoNote("feil: " .. tostring(err)) end
 end)
 
+------------------------------------------------------------------
+-- SKROT ALLE BILENE PÅ TRANSPORTEREN (F8, vent 2 sek, F8 igjen innen 10 sek)
+-- Virker der transporteren står. Bilene fjernes med det samme kallet knuseren bruker når den er ferdig:
+-- BP_GameMode:DestroyVehicle(CarId, false, false). Selve knuseren brukes ikke: ingen animasjon eller trofé.
+-- Plassen frigjøres som i spillets garasjelevering: på lastebilen eller tilhengeren, med ReleaseSlotIfHolds.
+-- Én bil om gangen. F8 underveis stopper køen. Kan ikke angres.
+-- Køen stopper ved alt som er uventet, og prøver aldri på nytt av seg selv.
+------------------------------------------------------------------
+local crushPending = { key = nil, untilTime = 0, lastPress = 0 }
+
+-- Bilene på lastebilen: en tabell fra CarId til bil, og antallet
+local function loadedCars(truck)
+    local out, cars, count = {}, {}, 0
+    truck:GetAllLodedVehicles(out)
+    for _, veh in ipairs(outList(out)) do
+        if not isVehicle(veh) then error("unexpected item on the transporter") end
+        local id = asString(veh.VehicleInfoObject.CarId)
+        if id == "" or cars[id] then error("missing or duplicate CarId") end
+        cars[id], count = veh, count + 1
+    end
+    return cars, count
+end
+
+local function sameObject(a, b)
+    return a and b and a:IsValid() and b:IsValid() and a:GetFullName() == b:GetFullName()
+end
+
+-- Finner plassene der akkurat denne bilen er LÅST, på lastebilen og tilhengeren.
+-- Samme plass kan stå i begge listene, så hver plass telles bare én gang. En plass som bare
+-- har registrert bilen uten å låse den, telles ikke. Spillets GetAllLodedVehicles sjekker også låsen.
+local function findSlots(truck, veh)
+    local found, seen = {}, {}
+    local function scan(owner, where)
+        if not (owner and owner:IsValid()) then return end
+        owner.VehicleSlots:ForEach(function(_, e)
+            local slot = e:get()
+            if not (slot and slot:IsValid() and sameObject(slot.ParkingSlotVehicle, veh)) then return end
+            local name = slot:GetFullName()
+            local duplicate, locked = seen[name] ~= nil, slot.HasLockedVehicle
+            log(string.format("SKROT   %s: %s låst=%s%s", where, name:match("[^%.:]+$"), tostring(locked),
+                duplicate and " (samme plass som i " .. seen[name] .. ")" or ""))
+            if duplicate then return end
+            seen[name] = where
+            if locked == true then found[#found + 1] = { slot = slot, where = where } end
+        end)
+    end
+    scan(truck, "truck")
+    scan(truck.Trailer, "trailer")
+    return found
+end
+
+-- Alle objekter av en klasse i spillverdenen nå. GetAllActorsOfClass skal ikke ta med objekter spillet
+-- har slettet, mens en lagret referanse kan se gyldig ut til minnet ryddes. Kaster feil hvis klassen mangler.
+local function worldActors(gm, classPath)
+    local statics = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+    local class = StaticFindObject(classPath)
+    if not (statics and statics:IsValid() and class and class:IsValid()) then error("can't list " .. classPath) end
+    local out, names, count = {}, {}, 0
+    statics:GetAllActorsOfClass(gm, class, out)
+    for _, actor in ipairs(outList(out)) do
+        names[actor:GetFullName()] = actor
+        count = count + 1
+    end
+    return names, count
+end
+
+local VEHICLE_CLASS = "/Game/CarDealerSim/Core/Vehicle/BP_VehicleBase.BP_VehicleBase_C"
+local TROPHY_CLASS = "/Game/CarDealerSim/Mechanics/Trophies/BP_Trophy_BASE.BP_Trophy_BASE_C"
+
+local function worldHasVehicle(gm, vehName)
+    local names, count = worldActors(gm, VEHICLE_CLASS)
+    if count == 0 then error("the list of cars in the world is empty") end
+    return names[vehName] ~= nil, count
+end
+
+-- Er plassen tom og ulåst?
+local function slotIsEmpty(slot)
+    if not slot:IsValid() then return false end
+    local parked = slot.ParkingSlotVehicle
+    return slot.HasLockedVehicle == false and not (parked and parked:IsValid())
+end
+
 local function money()
     local eco = FindFirstOf("BP_EconomySystem_C")
     if not (eco and eco:IsValid()) then error("economy system not found") end
     return eco.PlayerMoney
 end
 
+local function stopCrush(message)
+    local done = crushJob and crushJob.done or 0
+    log(string.format("SKROT stoppet etter %d biler: %s", done, message))
+    crushJob = nil
+    flash(string.format("Scrapping stopped after %d cars: %s", done, message), 20)
+end
+
+-- Er transporteren opptatt eller i bevegelse? Returnerer grunnen, eller nil hvis den er klar.
+local function transporterBusy(truck)
+    local mgr = FindFirstOf("BP_TransporterVehicleManager_C")
+    if not (mgr and mgr:IsValid()) then return "the transporter system isn't loaded, go closer to the dealership" end
+    local out = {}
+    mgr:IsDuringTransport(out)
+    if out.Result ~= false or mgr.IsTruckLeaving ~= false then return "the transporter is on a job" end
+    local v = truck:GetVelocity()
+    if math.sqrt(v.X ^ 2 + v.Y ^ 2 + v.Z ^ 2) > 20 then return "the transporter is moving" end
+    return nil
+end
+
+-- Kan bilen skrotes? Returnerer grunnen hvis den ikke kan det.
+local function cantScrap(gm, id, veh)
+    local info = veh.VehicleInfoObject
+    if info.PlayerOwned ~= true then return "you don't own it" end
+    if info.SellingPlayerPrice ~= 0 then return "it's sold" end
+    if getOffer(gm, id) then return "it's listed for sale" end
+    return nil
+end
+
+------------------------------------------------------------------
+-- TROFÉ FOR HVER BIL (Common, Silver, Gold eller Diamond)
+-- ALDRI send strukturer, eller tabeller med strukturer, til spillfunksjoner. 1. desember 2026 krasjet
+-- spillet av det i 0.21 (push_structproperty), og pcall stopper ikke en slik krasj.
+-- Her skrives bare fire enkle tall i knuserens egne data. Så lager spillets egen kode trofeet med
+-- Timeline_0__FinishedFunc, som ikke tar parametere.
+-- Rekkefølge: lag trofé -> sjekk det -> legg i inventaret -> betal -> frigjør og fjern bilen.
+------------------------------------------------------------------
+-- TrofeType: -1 = ingen trofé, 0 Common, 1 Silver, 2 Gold, 3 Diamond (4 Rust brukes ikke)
+local ScrapOpt = { TrofeType = 0, BortMinutter = 5 }
+local TROPHY_NAMES = { [-1] = "NONE", [0] = "COMMON", [1] = "SILVER", [2] = "GOLD", [3] = "DIAMOND" }
+local F_PRESETS = "VehiclePresets_2_039BAD6B4EC207D84F64FF9705D70A2B"
+local F_BRAND   = "Brand_30_9773E8AA414BB26D87930A81124F2F34"
+local F_MODEL   = "Model_27_D8DD805745959006898DA39315144340"
+local F_YEAR    = "ProductionYear_5_8BEAD0774673E44DCFA3BABD699AD618"
+local F_COLOR   = "VehiclePaintColor_8_FE1DDAA74E7774F4A3CD508FAAC4FE25"
+local F_COLORNAME = "ColorName_4_4D6C228D4CC534E6BCB645A290657AC9"
+local trophyStat = nil -- siste kall til AddVehicleTrophyCreatedStat
+
+local trophyHook = lateHook("/Game/CarDealerSim/Junkyard/BP_CarCrusher.BP_CarCrusher_C:AddVehicleTrophyCreatedStat",
+    function(self, Brand, Model, TrophyType)
+        trophyStat = { brand = Brand:get(), model = Model:get(), type = TrophyType:get() }
+        log(string.format("TROFE teller økt: merke=%s modell=%s type=%s", tostring(trophyStat.brand),
+            tostring(trophyStat.model), tostring(trophyStat.type)))
+    end)
+
+-- Et felt som ikke finnes kan komme som userdata, så bare ekte tall godtas
+local function wholeNumber(v)
+    return type(v) == "number" and v == math.floor(v)
+end
+
+-- Finner knuseren og prisen. Returnerer nil og grunnen hvis trofé ikke kan lages nå.
+local function trophyReady(gm, ttype)
+    if not trophyHook.done then return nil, "the trophy check isn't active yet, wait 10 seconds" end
+    local crusher = FindFirstOf("BP_CarCrusher_C")
+    if not (crusher and crusher:IsValid()) then return nil, "the crusher isn't loaded" end
+    if crusher.bCrushInProgress ~= false or crusher:GetCrushingProcessStatus() ~= false then
+        return nil, "the crusher is running"
+    end
+    -- Er No Trophy på, ville spillkoden startet en vanlig knusing i stedet
+    if crusher["No Trophy"] ~= false then return nil, "the crusher is set to no trophy" end
+    -- Et trofé som venter i knuseren skal ikke bli byttet ut
+    local waiting = crusher.SpawnedTrophy
+    if waiting and waiting:IsValid() and worldActors(gm, TROPHY_CLASS)[waiting:GetFullName()] then
+        return nil, "a trophy is waiting at the crusher, pick it up first"
+    end
+    local cost = nil
+    crusher.TrophyCreationCost:ForEach(function(k, v)
+        if k:get() == ttype then cost = v:get() end
+    end)
+    if type(cost) ~= "number" or cost <= 0 then return nil, "could not read the trophy price" end
+    if money() < cost then return nil, string.format("you need $%.0f for the trophy", cost) end
+    return crusher, cost
+end
+
+-- De fire tallene trofeet lages av. Returnerer nil og grunnen hvis noe ikke er et vanlig tall.
+local function trophyValues(info)
+    local preset = info.ModelPresetInfo
+    local v = { brand = preset[F_BRAND], model = preset[F_MODEL], year = info.ProductionYear,
+                color = info.Color[F_COLORNAME] }
+    for name, value in pairs({ brand = v.brand, model = v.model, color = v.color }) do
+        if not wholeNumber(value) or value < 0 or value > 255 then
+            return nil, string.format("could not read the car's %s (%s)", name, type(value))
+        end
+    end
+    if not wholeNumber(v.year) or v.year < 1900 or v.year > 2100 then
+        return nil, "could not read the car's year (" .. type(v.year) .. ")"
+    end
+    return v
+end
+
+-- Er trofétypen låst opp for denne bilmodellen? Common er alltid åpen.
+-- Spillet krever 10/25/50 lagde troféer av samme merke og modell for Silver/Gold/Diamond.
+-- Returnerer nil hvis den er åpen, ellers grunnen.
+--
+-- Telleren er det samme som trofémenyen ved knuseren viser (GetDestroyedCarsCount): summen av
+-- statistikkene "Trophy0".."Trophy4" for bilens merke og modell. Navnet lages av spillets egen
+-- BLF_Utils.CreateStatisticIndex og er et FName, så bare tall, tekst og objekter sendes inn.
+local THRESHOLD_FIELDS = { [1] = "SilverThreshold", [2] = "GoldThreshold", [3] = "DiamondThreshold" }
+
+-- Returnerer antallet, eller nil og grunnen
+local function trophyCount(gm, info)
+    local utils = StaticFindObject("/Game/CarDealerSim/Core/BLF_Utils.Default__BLF_Utils_C")
+    if not (utils and utils:IsValid()) then return nil, "could not find the game's helper functions" end
+    local stats = gm.BPC_PlayerStatistics
+    if not (stats and stats:IsValid()) then return nil, "could not find the game's statistics" end
+    local preset = info.ModelPresetInfo
+    local brand, model = preset[F_BRAND], preset[F_MODEL]
+    if not (wholeNumber(brand) and wholeNumber(model)) then return nil, "could not read the car's model" end
+    local sum = 0
+    for t = 0, 4 do
+        local idx, val = {}, {}
+        utils:CreateStatisticIndex(brand, model, "Trophy" .. t, gm, idx)
+        if idx.StatIndex == nil then return nil, "could not make the statistic name" end
+        stats:GetStatisticIntegerValue(idx.StatIndex, val)
+        if not wholeNumber(val.IntegerValue) or val.IntegerValue < 0 then return nil, "could not read the trophy count" end
+        sum = sum + val.IntegerValue
+    end
+    return sum
+end
+
+local function safeTrophyCount(gm, info)
+    local ok, count, why = pcall(trophyCount, gm, info)
+    if not ok then
+        log("TROFE teller feil: " .. tostring(count))
+        return nil, "could not read the trophy count"
+    end
+    return count, why
+end
+
+local function trophyLocked(gm, info, ttype)
+    if ttype == 0 then return nil end
+    local crusher = FindFirstOf("BP_CarCrusher_C")
+    if not (crusher and crusher:IsValid()) then return "the crusher isn't loaded" end
+    local required = crusher[THRESHOLD_FIELDS[ttype] or "?"]
+    if not wholeNumber(required) or required < 1 then return "could not read the unlock limit" end
+    local have, why = safeTrophyCount(gm, info)
+    if not have then return why end
+    if have < required then
+        return string.format("%s needs %d crushed cars of this model, and you have %d", TROPHY_NAMES[ttype], required, have)
+    end
+    return nil
+end
+
+-- Returnerer nil hvis alt gikk bra, ellers grunnen
+local function makeTrophy(gm, veh, expectedCost, ttype)
+    local info = veh.VehicleInfoObject
+    if info.WasWreck ~= false then return "wrecks can't get a trophy here" end
+    local crusher, cost = trophyReady(gm, ttype)
+    if not crusher then return cost end
+    if cost ~= expectedCost then return "the trophy price changed" end
+    local locked = trophyLocked(gm, info, ttype)
+    if locked then return locked end
+    log("TROFE steg 1: leser bilens tall")
+    local want, why = trophyValues(info)
+    if not want then return why end
+    log(string.format("TROFE steg 2: skriver merke=%d modell=%d år=%d farge=%d", want.brand, want.model, want.year, want.color))
+    crusher.VehicleData[F_PRESETS][F_BRAND] = want.brand
+    crusher.VehicleData[F_PRESETS][F_MODEL] = want.model
+    crusher.VehicleData[F_YEAR] = want.year
+    crusher.VehicleData[F_COLOR] = want.color
+
+    -- Les alt tilbake fra knuseren på nytt. Er noe feil, lages ikke trofeet.
+    log("TROFE steg 3: leser tallene tilbake")
+    local data = crusher.VehicleData
+    local got = { brand = data[F_PRESETS][F_BRAND], model = data[F_PRESETS][F_MODEL], year = data[F_YEAR], color = data[F_COLOR] }
+    for name, value in pairs(want) do
+        if got[name] ~= value then
+            log(string.format("TROFE feil verdi i %s: %s, skulle vært %s", name, tostring(got[name]), tostring(value)))
+            return "the trophy data could not be set"
+        end
+    end
+
+    local before = worldActors(gm, TROPHY_CLASS)
+    local oldType, oldInit = crusher["Trophy Type"], crusher.bInitialized
+    if not wholeNumber(oldType) or type(oldInit) ~= "boolean" then return "could not read the crusher state" end
+    trophyStat = nil
+    -- bInitialized må være på akkurat under kallet, ellers kjører spillet ExecuteCrush. Settes alltid tilbake.
+    local okCall, errCall = pcall(function()
+        crusher["Trophy Type"] = ttype
+        crusher.bInitialized = true
+        if crusher["Trophy Type"] ~= ttype or crusher.bInitialized ~= true or crusher["No Trophy"] ~= false then
+            error("the crusher state could not be set")
+        end
+        log("TROFE steg 4: spillet lager trofeet")
+        crusher:Timeline_0__FinishedFunc()
+    end)
+    local okRestore, errRestore = pcall(function()
+        crusher.bInitialized = oldInit
+        crusher["Trophy Type"] = oldType
+    end)
+    log(string.format("TROFE steg 5: kall=%s, satt tilbake=%s", okCall and "ok" or tostring(errCall),
+        okRestore and "ok" or tostring(errRestore)))
+
+    -- Nøyaktig ett nytt trofé, lagret i inventaret i samme bilde, før modellen er lastet
+    local trophy, trophyName, newCount = nil, nil, 0
+    for name, actor in pairs(worldActors(gm, TROPHY_CLASS)) do
+        if not before[name] then trophy, trophyName, newCount = actor, name, newCount + 1 end
+    end
+    local stored = false
+    if newCount == 1 then
+        log("TROFE steg 6: legger trofeet i inventaret")
+        local out = {}
+        local okStore, errStore = pcall(function() trophy:StoreItem(true, out) end)
+        stored = okStore and out.Success == true and not worldActors(gm, TROPHY_CLASS)[trophyName]
+        log(string.format("TROFE steg 7: lagret=%s %s", tostring(stored), okStore and "" or tostring(errStore)))
+    end
+    if not okCall or not okRestore then return "unexpected crusher error. Don't save, reload your save" end
+    if newCount ~= 1 then return "expected 1 new trophy, found " .. newCount .. ". Don't save, reload your save" end
+    if not stored then return "the trophy was not stored in your inventory. Don't save, reload your save" end
+    if not trophyStat or trophyStat.type ~= ttype or trophyStat.brand ~= want.brand
+        or trophyStat.model ~= want.model then
+        return "the trophy counter doesn't match the car. Don't save, reload your save"
+    end
+
+    -- Betal til slutt, når trofeet er i inventaret
+    local eco = FindFirstOf("BP_EconomySystem_C")
+    local start = money()
+    log("TROFE steg 8: betaler")
+    eco:SpendMoney(cost + 0.0)
+    local paid = start - money()
+    log(string.format("TROFE steg 9: betalt %.2f av %.2f", paid, cost))
+    if math.abs(paid - cost) > 0.5 then
+        return string.format("paid $%.0f instead of $%.0f. Don't save, reload your save", paid, cost)
+    end
+    return nil
+end
+
+------------------------------------------------------------------
+-- TRANSPORTEREN "KJØRER VEKK" MENS LASSET KNUSES
+-- Spillet har ingen tur for en tom transporter, så den og hengeren skjules og får kollisjon slått av
+-- (bare av/på-verdier sendes) til tiden er ute. Den kommer tilbake med en gang hvis spillet selv
+-- sender den på oppdrag, eller hvis lagringen byttes. Skjult tilstand lagres ikke av spillet.
+------------------------------------------------------------------
+local truckAway = nil -- { truckName, untilTime }
+
+-- Bilene på lasset skjules også, ellers ville de svevet der transporteren sto
+local function setTruckShown(truck, shown)
+    local actors = { truck, truck.Trailer }
+    local okCars, cars = pcall(loadedCars, truck)
+    if okCars and cars then
+        for _, veh in pairs(cars) do actors[#actors + 1] = veh end
+    end
+    for _, actor in ipairs(actors) do
+        if actor and actor:IsValid() then
+            actor:SetActorHiddenInGame(not shown)
+            actor:SetActorEnableCollision(shown)
+        end
+    end
+end
+
+local function truckBack(message)
+    local away = truckAway
+    truckAway = nil
+    local trucks = FindAllOf("BP_TowTruckBig_C") or {}
+    if #trucks == 1 and isStill(trucks[1], away.truckName) then
+        setTruckShown(trucks[1], true)
+        log("TRANSPORTER tilbake: " .. message)
+        flash("The transporter is back.", 8)
+    else
+        log("TRANSPORTER tilbake: fant den ikke igjen (" .. message .. ")")
+    end
+end
+
+local function truckAwayStep()
+    if not truckAway then return end
+    local trucks = FindAllOf("BP_TowTruckBig_C") or {}
+    if #trucks ~= 1 or not isStill(trucks[1], truckAway.truckName) then return truckBack("the save changed") end
+    local mgr = FindFirstOf("BP_TransporterVehicleManager_C")
+    if mgr and mgr:IsValid() then
+        local out = {}
+        mgr:IsDuringTransport(out)
+        if out.Result == true or mgr.IsTruckLeaving == true then return truckBack("the game sent it on a job") end
+    end
+    if crushJob then return end
+    if os.time() >= truckAway.untilTime then truckBack("time is up") end
+end
+
+local function sendTruckAway(truck, carCount)
+    if ScrapOpt.BortMinutter <= 0 then return end
+    local seconds = math.max(ScrapOpt.BortMinutter * 60, carCount * 5 + 60)
+    truckAway = { truckName = truck:GetFullName(), untilTime = os.time() + seconds }
+    setTruckShown(truck, false)
+    log(string.format("TRANSPORTER borte i %d sekunder", seconds))
+    flash(string.format("The transporter drives off with %d cars. Back at %s.", carCount,
+        os.date("%H:%M", truckAway.untilTime)), 10)
+end
+
+crushTest = function()
+    local now = os.time()
+    if crushJob then
+        -- Tastetrykk rett etter bekreftelsen kan være den samme tasten holdt inne
+        if now - crushJob.started >= 3 then crushJob.stop = true end
+        return
+    end
+    local confirming = crushPending.key ~= nil and now <= crushPending.untilTime
+    -- En tast som holdes inne gjentas, så for raske trykk bekrefter aldri
+    local lastPress = crushPending.lastPress
+    crushPending.lastPress = now
+    if confirming and now - lastPress < 2 then return end
+    local wantedKey = confirming and crushPending.key or nil
+    crushPending.key = nil
+
+    local gm = FindFirstOf("BP_GameMode_C")
+    if not (gm and gm:IsValid()) then flash("Load a save first.", 5); return end
+    local trucks = FindAllOf("BP_TowTruckBig_C") or {}
+    if #trucks ~= 1 then flash("Found " .. #trucks .. " transporters, expected 1. Nothing was done.", 8); return end
+    local truck = trucks[1]
+    if truckAway then flash("The transporter is away. Back at " .. os.date("%H:%M", truckAway.untilTime) .. ".", 8); return end
+    local busy = transporterBusy(truck)
+    if busy then flash("Nothing was done: " .. busy .. ".", 8); return end
+    local pc = FindFirstOf("BP_PlayerController_C")
+    local pawn = pc and pc:IsValid() and pc.Pawn
+    if pawn and pawn:IsValid() and sameObject(pawn, truck) then
+        flash("Nothing was done: get out of the transporter first.", 8)
+        return
+    end
+
+    local cars, count = loadedCars(truck)
+    if count == 0 then flash("No cars on the transporter.", 6); return end
+    local ids, total = {}, 0
+    for id, veh in pairs(cars) do
+        local why = cantScrap(gm, id, veh)
+        if why then
+            log("SKROT avvist: " .. id .. ": " .. why)
+            flash("Nothing was done: car " .. id:sub(1, 8) .. " can't be scrapped because " .. why .. ".", 10)
+            return
+        end
+        local slots = findSlots(truck, veh)
+        if #slots ~= 1 or slots[1].slot.HasLockedVehicle ~= true then
+            log(string.format("SKROT avvist: %s står på %d plasser, låst=%s", id, #slots,
+                tostring(slots[1] and slots[1].slot.HasLockedVehicle)))
+            flash("Nothing was done: could not find the exact spot for car " .. id:sub(1, 8) .. ".", 10)
+            return
+        end
+        log("SKROT plass: " .. id .. " står på " .. slots[1].where)
+        ids[#ids + 1] = id
+        total = total + veh.VehicleInfoObject.BuyingPlayerPrice
+    end
+    table.sort(ids)
+    -- Med trofé får hver bil sitt eget trofé. Alle bilene sjekkes før noe skjer.
+    local plan, cost, ttype = ids, nil, ScrapOpt.TrofeType
+    if ttype >= 0 then
+        local crusher, result = trophyReady(gm, ttype)
+        if not crusher then flash("Nothing was done: " .. result .. ".", 10); return end
+        cost = result
+        for _, id in ipairs(ids) do
+            local info = cars[id].VehicleInfoObject
+            if info.WasWreck ~= false then
+                flash("Nothing was done: car " .. id:sub(1, 8) .. " is a wreck, and wrecks can't get a trophy here.", 10)
+                return
+            end
+            local values, why = trophyValues(info)
+            if not values then flash("Nothing was done: car " .. id:sub(1, 8) .. ": " .. why .. ".", 10); return end
+            local locked = trophyLocked(gm, info, ttype)
+            if locked then flash("Nothing was done: car " .. id:sub(1, 8) .. ": " .. locked .. ".", 10); return end
+            log(string.format("TROFE forhåndssjekk %s: merke=%d modell=%d år=%d farge=%d type=%d pris=%.0f teller=%s", id:sub(1, 8),
+                values.brand, values.model, values.year, values.color, ttype, cost, tostring((safeTrophyCount(gm, info)))))
+        end
+        if money() < cost * #ids then
+            flash(string.format("Nothing was done: %d %s trophies cost $%.0f, and you have $%.0f.", #ids,
+                TROPHY_NAMES[ttype], cost * #ids, money()), 10)
+            return
+        end
+    end
+    -- Bekreftelsen gjelder bare akkurat de bilene, den typen og den troféprisen som ble vist
+    local key = table.concat(plan, ",") .. "|" .. table.concat(ids, ",") .. "|" .. tostring(ttype) .. "|" .. tostring(cost)
+
+    if not confirming or key ~= wantedKey then
+        if confirming then log("SKROT lasset er endret siden forrige trykk, viser det på nytt") end
+        for _, id in ipairs(plan) do
+            local info = cars[id].VehicleInfoObject
+            log(string.format("SKROT forslag: %s %s kjøpt for=%.0f dealer=%s", id,
+                cars[id]:GetClass():GetFName():ToString(), info.BuyingPlayerPrice, tostring(info.IsSpecialVehicle)))
+        end
+        crushPending.key, crushPending.untilTime = key, os.time() + 10
+        if cost then
+            flash(string.format("CRUSH ALL %d cars (bought for $%.0f) + %s TROPHY for each, $%.0f in all? CAN'T BE UNDONE. Wait 2 sec, then press F8 within 10 sec.",
+                count, total, TROPHY_NAMES[ttype], cost * count), 10)
+            return
+        end
+        flash(string.format("SCRAP ALL %d cars on the transporter, bought for $%.0f, NO TROPHY? CAN'T BE UNDONE. Wait 2 sec, then press F8 within 10 sec.",
+            count, total), 10)
+        return
+    end
+
+    local remaining = {}
+    for _, id in ipairs(ids) do remaining[id] = true end
+    -- Bare navn og CarId lagres. Lastebilen, spillmodusen og bilene som venter, hentes på nytt hvert sekund.
+    crushJob = { phase = "next", since = now, started = now, queue = plan, remaining = remaining,
+                 truckName = truck:GetFullName(), gmName = gm:GetFullName(),
+                 done = 0, total = #plan, trophyCost = cost, trophyType = ttype }
+    log(string.format("SKROT bekreftet: %d av %d biler, kjøpt for %.0f, trofé=%s, penger=%.0f", #plan, count, total,
+        tostring(cost), money()))
+    flash(string.format("Scrapping %d cars. Leave the transporter parked. F8 stops.", #plan), 10)
+    local okAway, errAway = pcall(sendTruckAway, truck, #plan)
+    if not okAway then
+        log("TRANSPORTER feil: " .. tostring(errAway))
+        pcall(setTruckShown, truck, true)
+        truckAway = nil
+    end
+end
+
+local function crushStep()
+    local job = crushJob
+    if not job then return end
+    local waited = os.time() - job.since
+    local trucks, gm = FindAllOf("BP_TowTruckBig_C") or {}, FindFirstOf("BP_GameMode_C")
+    local truck = trucks[1]
+    if #trucks ~= 1 or not isStill(truck, job.truckName) or not isStill(gm, job.gmName) then
+        return stopCrush("the transporter or save changed. Check the game.")
+    end
+    -- Bare bilen som er i gang kan forsvinne fra transporteren, og ingen nye skal ha kommet til
+    local cars, count = loadedCars(truck)
+    for id in pairs(job.remaining) do
+        if id ~= job.id and not cars[id] then return stopCrush("a waiting car left the transporter. Check the game.") end
+    end
+    for id in pairs(cars) do
+        if not job.remaining[id] then return stopCrush("the cars on the transporter changed. Check the game.") end
+    end
+
+    if job.phase == "next" then
+        if #job.queue == 0 then
+            log(string.format("SKROT ferdig: %d av %d biler, %d igjen på transporteren, penger=%.0f", job.done, job.total, count, money()))
+            crushJob = nil
+            flash(string.format("Done! Scrapped %d cars. %d left on the transporter.", job.done, count), 15)
+            return
+        end
+        if job.stop then return stopCrush("stopped with F8. " .. #job.queue .. " cars left.") end
+        if waited < 2 then return end
+        local busy = transporterBusy(truck)
+        if busy then return stopCrush(busy .. ".") end
+        local id = table.remove(job.queue, 1)
+        local veh = cars[id]
+        if not veh then return stopCrush("a waiting car is gone. Check the game.") end
+        local why = cantScrap(gm, id, veh)
+        if why then return stopCrush("car " .. id:sub(1, 8) .. " can't be scrapped because " .. why .. ".") end
+        local slots = findSlots(truck, veh)
+        if #slots ~= 1 or slots[1].slot.HasLockedVehicle ~= true then
+            return stopCrush("could not find the exact spot for car " .. id:sub(1, 8) .. ".")
+        end
+        -- Kontroll: sjekken må finne bilen mens den finnes, ellers kan vi ikke stole på den etterpå
+        local inWorld, worldCount = worldHasVehicle(gm, veh:GetFullName())
+        if not inWorld then return stopCrush("could not find the car in the world list. It was not scrapped.") end
+        log("SKROT kontroll: bilen finnes i verdenen (" .. worldCount .. " kjøretøy)")
+        if job.trophyCost then
+            local okTrophy, why = pcall(makeTrophy, gm, veh, job.trophyCost, job.trophyType)
+            if not okTrophy then
+                log("TROFE feil: " .. tostring(why))
+                why = "trophy error. Don't save, reload your save"
+            end
+            if why then return stopCrush(why .. ". The car was not scrapped.") end
+        end
+        job.id, job.veh, job.slot = id, veh, slots[1].slot
+        job.vehName, job.slotName = veh:GetFullName(), job.slot:GetFullName()
+        job.phase, job.since = "released", os.time()
+        log(string.format("SKROT bil %d av %d: %s, frigjør plassen på %s", job.done + 1, job.total, id, slots[1].where))
+        truck:ReleaseSlotIfHolds(job.slot, veh)
+        cars = loadedCars(truck)
+        waited = 0
+        -- Fortsetter rett under hvis plassen er frigjort med en gang, så bilen ikke rekker å flytte seg
+    end
+
+    if job.phase == "released" then
+        if not isStill(job.slot, job.slotName) then return stopCrush("the car's spot changed. That car was not scrapped.") end
+        if cars[job.id] or not slotIsEmpty(job.slot) then
+            if waited > 3 then
+                log(string.format("SKROT ikke frigjort: på lista=%s, tom plass=%s", tostring(cars[job.id] ~= nil),
+                    tostring(slotIsEmpty(job.slot))))
+                stopCrush("the transporter did not release the car properly. That car was not scrapped.")
+            end
+            return
+        end
+        if not isStill(job.veh, job.vehName) then return stopCrush("the car disappeared before it was scrapped. Check the game.") end
+        if asString(job.veh.VehicleInfoObject.CarId) ~= job.id then return stopCrush("the car changed. It was not scrapped.") end
+        job.phase, job.since = "destroy", os.time()
+        local before = money()
+        -- Samme argumenter som knuseren bruker: ikke midlertidig, og rydd opp i hendelser
+        gm:DestroyVehicle(job.id, false, false)
+        local after = money()
+        log(string.format("SKROT DestroyVehicle kalt for %s, penger %.0f -> %.0f", job.id, before, after))
+        if after ~= before then return stopCrush("your money changed. Check the game.") end
+        return
+    end
+
+    if job.phase == "destroy" then
+        local inWorld, worldCount = worldHasVehicle(gm, job.vehName)
+        if not inWorld and not cars[job.id] then
+            log(string.format("SKROT bilen er borte fra verdenen (%d kjøretøy igjen), referansen ser gyldig ut=%s",
+                worldCount, tostring(isStill(job.veh, job.vehName))))
+            job.remaining[job.id] = nil
+            job.done = job.done + 1
+            log(string.format("SKROT bil fjernet: %s, %d av %d", job.id, job.done, job.total))
+            flash(string.format("Scrapped %d of %d cars.", job.done, job.total), 6)
+            job.id, job.veh, job.slot, job.vehName, job.slotName = nil, nil, nil, nil, nil
+            job.phase, job.since = "next", os.time()
+        elseif waited > 10 then
+            log(string.format("SKROT fortsatt der: i verdenen=%s, på lista=%s, referanse=%s", tostring(inWorld),
+                tostring(cars[job.id] ~= nil), tostring(isStill(job.veh, job.vehName))))
+            stopCrush("the car is still there. Check the game, don't try again.")
+        end
+    end
+end
+
+every(1000, "Skrot-løkke", function()
+    local ok, err = pcall(crushStep)
+    if not ok then
+        log("SKROT feil: " .. tostring(err))
+        stopCrush("unexpected error. Check the cars in the game.")
+    end
+    local okAway, errAway = pcall(truckAwayStep)
+    if not okAway then
+        log("TRANSPORTER feil: " .. tostring(errAway))
+        if truckAway then pcall(truckBack, "error") end
+        truckAway = nil
+    end
+end)
+
 ------------------------------------------------------------------
 -- AUTOMATISK SALG I BUTIKKEN (AV som standard)
--- ON = start samtalen og godta full annonsepris. Starter bare når du er til fots, innen 30 meter,
+-- ON = start samtalen og godta full annonsepris. Starter bare når du er til fots (uansett avstand),
 -- og når musepekeren er skjult.
 -- Godtar bare fast pris og full annonsepris. Hvert salg og hver samtale prøves bare én gang.
 ------------------------------------------------------------------
 local AutoSell = { AutoSelg = false }
-local START_DISTANCE = 3000 -- 30 meter
+local START_DISTANCE = 1e12 -- ingen grense: salg godtas uansett hvor man er (2. des. 2026). Var 30 m.
 local sellState = { tried = {}, started = {}, seenKey = nil, seenAt = 0, waitKey = nil, waitAt = 0,
                     check = nil, startedAt = nil, blocked = nil, note = nil }
 
@@ -1023,7 +1650,15 @@ local function readClient(client)
     if saleType ~= 0 and saleType ~= 1 then return nil end -- 0 = trolig betaling nå, 1 = trolig avbetaling
     local carId = asString(info.CarId)
     if carId == "" or type(offer.OfferPrice) ~= "number" or offer.OfferPrice <= 0 then return nil end
-    return { carId = carId, price = offer.OfferPrice, saleType = saleType, key = client:GetFullName() .. "|" .. carId }
+    local price = offer.OfferPrice
+    -- Dagens tilbud: spillet setter selv ned prisen ("NEW PRICE" på skiltet). Da er det den prisen som gjelder.
+    -- 2. desember 2026: annonse 121 931, skilt og bud 103 642 (85 %).
+    if info.bIsDailyDealSale == true then
+        local deal = info.DailyDealPrice
+        if type(deal) ~= "number" or deal < price * 0.5 or deal > price then return nil end
+        price = deal
+    end
+    return { carId = carId, price = price, saleType = saleType, key = client:GetFullName() .. "|" .. carId }
 end
 
 -- Er samtalen åpen, og byr kunden full annonsepris på riktig bil?
@@ -1042,6 +1677,20 @@ local function readyToAccept(client, sale)
         return nil, string.format("current price %s is below the price %.0f", tostring(comp.CurrentValue), sale.price)
     end
     return comp
+end
+
+-- Godtar hvis alt stemmer. Returnerer true hvis salget ble godtatt.
+local function tryAccept(client, sale, now)
+    local comp, why = readyToAccept(client, sale)
+    if not comp then
+        sellNote("godtar ikke " .. sale.carId .. ": " .. why)
+        return false
+    end
+    sellState.tried[sale.key] = true -- settes før kallet, så det aldri prøves to ganger
+    sellState.check = { carId = sale.carId, price = sale.price, saleType = sale.saleType, money = money(), at = now }
+    log(string.format("AUTOSALG godtar %s for %.0f, type=%d", sale.carId, sale.price, sale.saleType))
+    comp:ButtonAcceptNew()
+    return true
 end
 
 local function autoSellCheck()
@@ -1069,6 +1718,7 @@ local function autoSellCheck()
         sellState.seenKey, sellState.waitKey, sellState.startedAt = nil, nil, nil
         return
     end
+    if crushJob then return end
 
     local talking, waiting = nil, nil
     for _, client in ipairs(FindAllOf("BP_ClientBase_C") or {}) do
@@ -1084,26 +1734,8 @@ local function autoSellCheck()
         end
     end
 
-    if talking then
-        local sale = talking.sale
-        local comp, why = readyToAccept(talking.client, sale)
-        if not comp then
-            sellState.seenKey = nil
-            sellNote("godtar ikke " .. sale.carId .. ": " .. why)
-        elseif sellState.seenKey ~= sale.key then
-            -- Må være likt ved to sjekker på rad
-            sellState.seenKey, sellState.seenAt = sale.key, now
-        elseif now - sellState.seenAt >= 1 then
-            sellState.seenKey = nil
-            sellState.tried[sale.key] = true -- settes før kallet, så det aldri prøves to ganger
-            sellState.check = { carId = sale.carId, price = sale.price, saleType = sale.saleType, money = money(), at = now }
-            log(string.format("AUTOSALG godtar %s for %.0f, type=%d", sale.carId, sale.price, sale.saleType))
-            comp:ButtonAcceptNew()
-            return
-        end
-    else
-        sellState.seenKey = nil
-    end
+    -- Salgsvinduet skal være oppe så kort som mulig (2. des. 2026): godta ved første sjekk der alt stemmer
+    if talking and tryAccept(talking.client, talking.sale, now) then return end
 
     -- Modden startet en samtale, men kunne ikke godta den
     if sellState.startedAt then
@@ -1123,22 +1755,28 @@ local function autoSellCheck()
     local a, b = pawn:K2_GetActorLocation(), waiting.client:K2_GetActorLocation()
     if math.sqrt((a.X - b.X) ^ 2 + (a.Y - b.Y) ^ 2) > START_DISTANCE then
         sellState.waitKey = nil
-        sellNote("en kunde venter, men du er mer enn 30 meter unna")
+        sellNote("en kunde venter, men du er for langt unna")
         return
     end
     if sellState.waitKey ~= waiting.sale.key then
         sellState.waitKey, sellState.waitAt = waiting.sale.key, now
         return
     end
-    if now - sellState.waitAt < 3 then return end
+    if now - sellState.waitAt < 2 then return end -- var 3 s; ett sekund raskere (2. des. 2026)
     sellState.waitKey = nil
     sellState.started[waiting.sale.key] = true -- settes før kallet
     sellState.startedAt = now
-    log("AUTOSALG starter samtale om " .. waiting.sale.carId)
+    log(string.format("AUTOSALG starter samtale om %s, pris=%.0f", waiting.sale.carId, waiting.sale.price))
     waiting.client:Interact()
+    -- Prøv å godta med en gang, før vinduet rekker å vises. Ellers tar neste runde (om 0,25 s) det.
+    local client, sale = waiting.client, waiting.sale
+    if client:IsValid() and client.IsInNegotiation == true and not sellState.tried[sale.key] then
+        local again = readClient(client)
+        if again and again.key == sale.key then tryAccept(client, again, now) end
+    end
 end
 
-every(1000, "Autosalg-løkke", function()
+every(250, "Autosalg-løkke", function()
     local ok, err = pcall(autoSellCheck)
     if not ok then
         log("AUTOSALG feil: " .. tostring(err))
@@ -1188,6 +1826,13 @@ local menuRows = {
           autoState.key, autoState.note, autoState.status = nil, nil, nil
           if dir < 0 then autoState.blocked = nil end
       end },
+    { label = "Crushing (F8): trophy", key = "TrofeType", tbl = ScrapOpt, min = -1, max = 3,
+      text = function() return TROPHY_NAMES[ScrapOpt.TrofeType] or "?" end,
+      change = function(dir)
+          ScrapOpt.TrofeType = math.max(-1, math.min(3, ScrapOpt.TrofeType + dir))
+          crushPending.key = nil -- en gammel forhåndsvisning gjelder ikke lenger
+      end },
+    numRow("Crushing: transporter away (min)", ScrapOpt, "BortMinutter", 1, 0, 30),
     { label = "Auto-sell in store", key = "AutoSelg", tbl = AutoSell,
       text = function()
           if sellState.blocked then return "STOPPED (Left, then Right = restart)" end
@@ -1286,4 +1931,4 @@ menuKey(Key.DOWN_ARROW,  function() menu.index = menu.index % #menuRows + 1 end)
 menuKey(Key.LEFT_ARROW,  function() menuChange(-1) end)
 menuKey(Key.RIGHT_ARROW, function() menuChange(1) end)
 
-log(MOD_NAME .. " v" .. VERSION .. " lastet. K = meny, F6 = statuslinje, Num 1 = salgsbonanza, F9/F10 = dump.")
+log(MOD_NAME .. " v" .. VERSION .. " lastet. K = meny, F6 = statuslinje, Num 1 = salgsbonanza, F8 = skrot lasset, F9/F10 = dump.")
