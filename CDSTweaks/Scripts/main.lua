@@ -1,5 +1,6 @@
 --[[
-  CDSTweaks – UE4SS Lua-mod for Car Dealer Simulator  (v0.23)
+  Wrasko Tweaks – UE4SS Lua-mod for Car Dealer Simulator  (mappe: CDSTweaks)
+  https://wrasko.com
   Krever UE4SS v4.0.0. Se README.md for installasjon, taster og advarsler.
 
   Ta sikkerhetskopi av lagringene først. Modden kan lage annonser og godta salg.
@@ -33,6 +34,8 @@ local Config = {
 }
 
 ------------------------------------------------------------------
+local MOD_NAME = "Wrasko Tweaks"
+local VERSION = "0.24"
 local TAG = "[CDSTweaks] "
 local function log(msg) print(TAG .. tostring(msg) .. "\n") end
 
@@ -161,10 +164,10 @@ local function updateHud()
     local line, r, g, b
     if now < bonanzaUntil then
         local left = bonanzaUntil - now
-        line = string.format("● CDSTweaks  SALES BOOST x%g  (%d:%02d left)", Config.BonanzaMultiplikator, left // 60, left % 60)
+        line = string.format("● %s v%s  SALES BOOST x%g  (%d:%02d left)", MOD_NAME, VERSION, Config.BonanzaMultiplikator, left // 60, left % 60)
         r, g, b = 1.0, 0.6, 0.1
     else
-        line = string.format("● CDSTweaks  customers x%g", Config.KundeMultiplikator)
+        line = string.format("● %s v%s", MOD_NAME, VERSION)
         r, g, b = 0.3, 1.0, 0.3
     end
     if hud.flash and now < hud.flashUntil then
@@ -1204,7 +1207,7 @@ local menuRows = {
 }
 
 menu.render = function()
-    local out = { "=== CDSTweaks menu ===   (K closes)" }
+    local out = { "=== " .. MOD_NAME .. " v" .. VERSION .. " ===   (K closes)" }
     for i, row in ipairs(menuRows) do
         local sel = (i == menu.index)
         out[#out + 1] = (sel and "> " or "   ") .. row.label .. ":  " ..
@@ -1283,4 +1286,4 @@ menuKey(Key.DOWN_ARROW,  function() menu.index = menu.index % #menuRows + 1 end)
 menuKey(Key.LEFT_ARROW,  function() menuChange(-1) end)
 menuKey(Key.RIGHT_ARROW, function() menuChange(1) end)
 
-log("v0.23 lastet. K = meny, F6 = statuslinje, Num 1 = salgsbonanza, F9/F10 = dump.")
+log(MOD_NAME .. " v" .. VERSION .. " lastet. K = meny, F6 = statuslinje, Num 1 = salgsbonanza, F9/F10 = dump.")

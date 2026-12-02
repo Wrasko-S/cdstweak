@@ -1,6 +1,7 @@
-# CDSTweaks
+# Wrasko Tweaks
 
-An unofficial [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) Lua mod for the PC game *Car Dealer Simulator*.
+An unofficial [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) Lua mod for the PC game *Car Dealer Simulator*,
+made by [Wrasko Games](https://wrasko.com). The mod's folder is called `CDSTweaks`.
 It is a fan project and is not affiliated with the game's developer or publisher. No game files are included.
 
 > **Test version. Back up your saves first.** Automatic listing and automatic store sales create real ads and
@@ -43,13 +44,26 @@ exact build has been checked for code structure but has not been started in the 
 
 ## Installation
 
+Download the mod from [Releases](https://github.com/Wrasko-S/cdstweak/releases). Each release has two ZIP files.
+The **Source code** downloads that GitHub adds are not ready to install.
+
+| File | Use it if |
+|---|---|
+| `WraskoTweaks-vX.XX-with-UE4SS.zip` | You don't have UE4SS installed for this game |
+| `WraskoTweaks-vX.XX-mod-only.zip` | UE4SS v4.0.0 is already installed |
+
 1. Close the game and back up `%LOCALAPPDATA%\CarDealerSimulator\Saved\SaveGames`.
-2. Download `UE4SS_v4.0.0.zip` from the
-   [official UE4SS releases](https://github.com/UE4SS-RE/RE-UE4SS/releases). Extract it into
-   `<game folder>\CarDealerSimulator\Binaries\Win64`.
-3. Copy the `CDSTweaks` folder to `<game folder>\CarDealerSimulator\Binaries\Win64\ue4ss\Mods\`.
-   `enabled.txt` turns the mod on.
-4. Start the game and load a save. The status text should appear after a few seconds.
+2. Open the game folder: in Steam, right-click the game and choose **Manage → Browse local files**. Then go to
+   `CarDealerSimulator\Binaries\Win64`.
+3. Extract the ZIP file into `Win64`, and allow it to merge folders.
+   - **With UE4SS:** `dwmapi.dll` and the `ue4ss` folder end up directly in `Win64`.
+   - **Mod only:** the `CDSTweaks` folder ends up in `Win64\ue4ss\Mods\`. `enabled.txt` turns the mod on.
+4. Start the game and load a save. The text "Wrasko Tweaks" and the version number should appear after a few
+   seconds.
+
+**Manual installation:** download `UE4SS_v4.0.0.zip` from the
+[official UE4SS releases](https://github.com/UE4SS-RE/RE-UE4SS/releases) and extract it into `Win64`. Then copy
+the `CDSTweaks` folder from this repository to `Win64\ue4ss\Mods\`.
 
 **To remove only this mod**, close the game and delete `ue4ss\Mods\CDSTweaks`. If you don't use any other UE4SS
 mods, you can also delete `dwmapi.dll` and the `ue4ss` folder from `Win64`. Removing the mod does not undo
@@ -83,4 +97,5 @@ boost and the status text's on/off state are not saved. The code comments and mo
 
 ## Licence
 
-No licence has been chosen yet.
+No licence has been chosen for this mod yet. UE4SS, which is included in the `with-UE4SS` download, is
+made by the UE4SS team and is distributed under its own MIT licence. That licence is included in the download.
