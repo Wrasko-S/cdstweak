@@ -98,6 +98,11 @@ boost and the status text's on/off state are not saved. The code comments and mo
 
 ## Troubleshooting
 
+- **The game won't start: "CreateProcess() returned 11c7":** Windows has blocked one of UE4SS's files
+  (`dwmapi.dll` or `ue4ss\UE4SS.dll`) because they were downloaded and are not signed. Close Steam's error, then
+  right-click each of the two files, choose **Properties**, tick **Unblock** at the bottom and click **OK**. If
+  there is no Unblock box, *Smart App Control* in Windows Security may be blocking them. In that case, delete
+  `dwmapi.dll` from `Win64` to start the game without mods again.
 - **No text on screen:** load a save, wait a few seconds and press F6 once. Don't use the arrow keys while the
   text is missing, because the menu may be open without being visible.
 - **Auto-sell says STOPPED:** it stops after a sale it could not finish. Finish that sale yourself, then open the
