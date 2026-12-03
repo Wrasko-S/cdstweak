@@ -36,7 +36,7 @@ local Config = {
 
 ------------------------------------------------------------------
 local MOD_NAME = "Wrasko Tweaks"
-local VERSION = "0.29"
+local VERSION = "0.30"
 local TAG = "[CDSTweaks] "
 local function log(msg) print(TAG .. tostring(msg) .. "\n") end
 
@@ -756,6 +756,85 @@ end
 every(Restock.SjekkSekunder * 1000, "Påfyll-løkke", restockCheck)
 
 ------------------------------------------------------------------
+-- DRIVSTOFFTANKEN PÅ TOMTA (BP_UndergroundTankSystem_C, "UTS")
+-- Tre tanker: Fuel1..3 med MaxFuel1..3. Pumpa trekker fra dem (WBP_FuelUTSWidget:DeductFuelFromUTS).
+-- Når tankene til sammen er under grensen, fylles de helt opp med UTS:SetFuel(liter, indeks), som er
+-- spillets egen funksjon (BI_Fuelable). Det koster literprisen på bensinstasjonen (FuelPrice i
+-- WBP_FuelWidget) pluss en leveringsavgift. Betales med SpendMoney, så det blir ikke en linje i banken.
+------------------------------------------------------------------
+local FuelTank = { Fyll = false, UnderProsent = 25, Levering = 2000 }
+local fuelTankNote, fuelTankBlocked = nil, nil
+local FUEL_WIDGET = "/Game/CarDealerSim/Mechanics/RepairZone/Refuel/WBP_FuelWidget"
+
+local function fuelNote(note)
+    if fuelTankNote ~= note then fuelTankNote = note; log("DRIVSTOFF " .. note) end
+end
+
+-- Literprisen på bensinstasjonen, lest fra spillets egen pumpe
+local function fuelPrice()
+    local path = FUEL_WIDGET .. ".Default__WBP_FuelWidget_C"
+    local cdo = StaticFindObject(path)
+    if not (cdo and cdo:IsValid()) then
+        pcall(LoadAsset, FUEL_WIDGET)
+        cdo = StaticFindObject(path)
+    end
+    local price = cdo and cdo:IsValid() and cdo.FuelPrice
+    if type(price) ~= "number" or price <= 0 or price > 100 then return nil end
+    return price
+end
+
+local function fuelTankCheck()
+    if not FuelTank.Fyll or fuelTankBlocked then return end
+    local uts = FindFirstOf("BP_UndergroundTankSystem_C")
+    if not (uts and uts:IsValid()) then return fuelNote("fant ikke drivstofftanken (er den kjøpt, og er du i nærheten?)") end
+    local fuel, max = {}, {}
+    for i = 1, 3 do
+        fuel[i], max[i] = uts["Fuel" .. i], uts["MaxFuel" .. i]
+        if type(fuel[i]) ~= "number" or type(max[i]) ~= "number" then return fuelNote("kunne ikke lese tankene") end
+    end
+    local total, capacity = fuel[1] + fuel[2] + fuel[3], max[1] + max[2] + max[3]
+    if capacity <= 0 then return fuelNote("tankene har ingen kapasitet") end
+    local percent = total / capacity * 100
+    if percent >= FuelTank.UnderProsent then
+        return fuelNote(string.format("%.0f av %.0f liter (%.0f %%)", total, capacity, percent))
+    end
+    local price = fuelPrice()
+    if not price then return fuelNote("fant ikke literprisen, fyller ikke") end
+    local liters = capacity - total
+    local cost = liters * price + FuelTank.Levering
+    local eco = FindFirstOf("BP_EconomySystem_C")
+    if not (eco and eco:IsValid()) then return end
+    local before = eco.PlayerMoney
+    if before < cost then return fuelNote(string.format("trenger $%.0f for å fylle tanken", cost)) end
+    log(string.format("DRIVSTOFF fyller %.1f liter à %.2f + levering %.0f = %.0f, penger=%.0f", liters, price, FuelTank.Levering, cost, before))
+    for i = 1, 3 do
+        if fuel[i] < max[i] then uts:SetFuel(max[i] + 0.0, i - 1) end
+    end
+    pcall(function() uts:UpdateIndicators() end)
+    local after = uts.Fuel1 + uts.Fuel2 + uts.Fuel3
+    if math.abs(after - capacity) > 0.5 then
+        fuelTankBlocked = string.format("the tank has %.0f of %.0f liters after filling", after, capacity)
+        log("DRIVSTOFF stoppet: " .. fuelTankBlocked)
+        flash("Fuel tank: " .. fuelTankBlocked .. ". Nothing was paid.", 15)
+        return
+    end
+    eco:SpendMoney(cost + 0.0)
+    local paid = before - eco.PlayerMoney
+    log(string.format("DRIVSTOFF betalt %.0f av %.0f", paid, cost))
+    if math.abs(paid - cost) > 0.5 then fuelTankBlocked = string.format("paid $%.0f instead of $%.0f", paid, cost) end
+    flash(string.format("Fuel tank refilled: %.0f liters for $%.0f (incl. $%.0f delivery).", liters, cost, FuelTank.Levering), 10)
+    fuelTankNote = nil
+end
+
+every(30000, "Drivstoff-løkke", function()
+    local ok, err = pcall(fuelTankCheck)
+    if not ok then
+        log("DRIVSTOFF feil: " .. tostring(err))
+        fuelTankBlocked = "unexpected error"
+    end
+end)
+
+------------------------------------------------------------------
 -- AUTO-UTLEGGING FOR SALG  (v0.4: kun PRØVEMODUS – legger ikke ut noe ennå)
 ------------------------------------------------------------------
 local function callOut(obj, fname, ...)
@@ -1096,7 +1175,12 @@ end
 
 -- Beregner prisen med bilder og garanti, og setter alltid feltene tilbake
 local function priceFor(info, points, studio, dealer)
-    local base = readValue(info)
+    -- Grunnverdien leses uten bilder og garanti. Biler som er tatt tilbake etter et salg, har fortsatt
+    -- bilde- og garantiverdiene fra den gamle annonsen, og da ville grunnverdien blitt for høy.
+    local restoreBase = applyListingState(info, 0, false, false)
+    local okBase, base = pcall(readValue, info)
+    restoreBase()
+    if not okBase then error(base) end
     -- Dealerbiler: 1,4 x verdien FØR bildene telles med, rundet ned (sett i opptakene)
     if dealer then return math.floor(base * DEALER_FACTOR), base, base end
     local restore = applyListingState(info, points, studio, true)
@@ -1110,6 +1194,8 @@ local function priceFor(info, points, studio, dealer)
     end
     return math.floor(value * LISTING_PERCENT + 0.5), base, value
 end
+
+local repoNoted = {}
 
 -- Finner en ferdig bil, enten vanlig bil eller dealerbil
 local function findCarToList(gm, eco)
@@ -1131,8 +1217,13 @@ local function findCarToList(gm, eco)
             local dealer = info.IsSpecialVehicle
             if type(dealer) ~= "boolean" then return skip("unknown car type") end
             if info.IsWreckForSell or info.IsAbandonedWreck then return skip("wreck") end
-            if info.CapturedPointsInOffer ~= 0 then return skip("photos already in an ad") end
             if getOffer(gm, id) then return skip("already listed") end
+            -- Biler som er tatt tilbake fordi kjøperen ikke betalte avbetalingen, beholder bildeverdien fra
+            -- den gamle annonsen (CapturedPointsInOffer), men har ingen annonse. De kan legges ut på nytt.
+            if info.CapturedPointsInOffer ~= 0 and not repoNoted[id] then
+                repoNoted[id] = true
+                log("AUTO " .. short .. " har bilder fra en gammel annonse, men ingen annonse nå (trolig tatt tilbake)")
+            end
             local tScore, tDrive = {}, {}
             info:GetTechnicalCondition(tScore, tDrive)
             if type(tScore.Score) ~= "number" or tScore.Score < 0.9999 then return skip("not 100%") end
@@ -2073,6 +2164,18 @@ local menuRows = {
       end },
     numRow("Restock: alert when below",         Restock, "BestillNaarUnder",        5,   5,   95, resetRestockReports),
     numRow("Restock: amount to order",        Restock, "AntallAaBestille",        10,  10,  100, resetRestockReports),
+    { label = "Fuel tank: refill automatically", key = "Fyll", tbl = FuelTank,
+      text = function()
+          if fuelTankBlocked then return "STOPPED: " .. fuelTankBlocked .. " (Left = reset)" end
+          return onOff(FuelTank.Fyll)
+      end,
+      change = function(dir)
+          FuelTank.Fyll = dir > 0
+          if dir < 0 then fuelTankBlocked = nil end
+          fuelTankNote = nil
+      end },
+    numRow("Fuel tank: refill when below (%)",  FuelTank, "UnderProsent",          5,   5,   95),
+    numRow("Fuel tank: delivery fee ($)",       FuelTank, "Levering",              500, 0,   10000),
     numRow("Fluids: order when below (bottles)", Restock, "VaeskeUnder",           5,   0,   500, resetRestockReports),
     numRow("Fluids: bottles to order",          Restock, "VaeskeAntall",            5,   5,   100, resetRestockReports),
     { label = "Auto-list finished cars", key = "AutoUtlegging", tbl = AutoList,

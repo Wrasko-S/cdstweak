@@ -24,6 +24,7 @@ It is a fan project and is not affiliated with the game's developer or publisher
 | Order workshop supplies automatically | Off | Works |
 | Deep pockets: more inventory slots | 25 (normal) | Works |
 | Bigger warehouse: more storage space | 1x (normal) | Works |
+| Refill the fuel tanks at the dealership | Off | Works |
 
 **Automatic ordering** checks every 30 seconds the variant of each workshop supply (foam, wax, polish,
 sandpaper, putty, finishing and paint) that is selected at its station. When one is below the limit (25), it
@@ -36,11 +37,16 @@ not shown as its own line in the bank app.
 (not your pockets, because automated cars only take bottles from the warehouse) and orders 10 when there are
 fewer than 5. Both numbers can be changed in the menu.
 
+**Fuel tank refill** fills the three underground tanks behind the dealership's fuel pump when they are below
+25% together. You pay the gas station's price per litre plus a delivery fee ($2,000 by default), so you no longer
+have to drive the mobile tank back and forth. The limit and the fee can be changed in the menu.
+
 **Deep pockets** sets how many slots your inventory has, from 25 (the normal game) to 200. **Bigger warehouse**
 multiplies the warehouse space you have from upgrades, from 1x (the normal game) to 5x.
 
 **Automatic listing** only uses cars that are parked on a sales spot outside, at 100% technical condition,
-drivable, not already listed, and that have a complete set of photos. All of the car's photos are added.
+drivable, not already listed, and that have a complete set of photos. All of the car's photos are added. Cars
+that were taken back because the buyer stopped paying installments are listed again too.
 
 - **Normal cars:** 110% of the market value with photos and warranty. Fixed price, installments, online sale
   and warranty are turned on.
