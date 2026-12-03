@@ -32,6 +32,10 @@ paid, and the delivery truck and your warehouse worker handle the rest as usual.
 again until it is on the shelf, and it orders nothing while your own shop cart has items in it. The purchase is
 not shown as its own line in the bank app.
 
+**Engine oil, coolant and brake fluid** are ordered the same way. The mod counts the bottles in your warehouse
+(not your pockets, because automated cars only take bottles from the warehouse) and orders 10 when there are
+fewer than 5. Both numbers can be changed in the menu.
+
 **Deep pockets** sets how many slots your inventory has, from 25 (the normal game) to 200. **Bigger warehouse**
 multiplies the warehouse space you have from upgrades, from 1x (the normal game) to 5x.
 

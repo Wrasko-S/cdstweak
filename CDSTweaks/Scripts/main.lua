@@ -36,7 +36,7 @@ local Config = {
 
 ------------------------------------------------------------------
 local MOD_NAME = "Wrasko Tweaks"
-local VERSION = "0.28"
+local VERSION = "0.29"
 local TAG = "[CDSTweaks] "
 local function log(msg) print(TAG .. tostring(msg) .. "\n") end
 
@@ -482,7 +482,16 @@ local Restock = {
     Bestill          = false, -- true = bestill automatisk (menyvalg)
     BestillNaarUnder = 25,    -- bestill når antall av valgt variant er under dette
     AntallAaBestille = 50,
+    VaeskeUnder      = 5,     -- olje, kjølevæske og bremsevæske: bestill når færre flasker enn dette
+    VaeskeAntall     = 10,    -- antall flasker per bestilling
     SjekkSekunder    = 30,
+}
+-- Væsker er flasker i varehuset (BPC_PlayerStorage), slått opp med GetItemsByID.
+-- ID-ene og produktene er fra WBP_Worker_FluidChange:GetBottlesFromPlayerAndStorage.
+local FLUIDS = {
+    { id = "EngineOil4L",  label = "Engine oil",  path = "/Game/CarDealerSim/DataAssets/Products/Fluids/BP_Product_EngineOil.BP_Product_EngineOil_C" },
+    { id = "Coolant5L",    label = "Coolant",     path = "/Game/CarDealerSim/DataAssets/Products/Fluids/BP_Product_Coolant.BP_Product_Coolant_C" },
+    { id = "BrakeFluid1L", label = "Brake fluid", path = "/Game/CarDealerSim/DataAssets/Products/Fluids/BP_Product_BrakeFluid.BP_Product_BrakeFluid_C" },
 }
 local CART_NAME = "CarParts"
 local PRODUCT_DIR = "/Game/CarDealerSim/DataAssets/Products/ConsumableMaterials/"
@@ -526,6 +535,37 @@ local function productClass(typeName, variantName)
     end
     if cls and cls:IsValid() then return cls, name .. "_C" end
     return nil
+end
+
+local function loadedClass(path)
+    local cls = StaticFindObject(path)
+    if not (cls and cls:IsValid()) then
+        pcall(LoadAsset, (path:gsub("%.[^.]+$", "")))
+        cls = StaticFindObject(path)
+    end
+    if cls and cls:IsValid() then return cls, path:match("%.([^.]+)$") end
+    return nil
+end
+
+-- Antall flasker med denne ID-en i varehuset. Inventaret telles ikke: automatiserte biler
+-- (VehicleAutomationIsAutomated) henter bare fra varehuset, se GetBottlesFromPlayerAndStorage.
+local function bottleCount(id)
+    local total = 0
+    local gm = FindFirstOf("BP_GameMode_C")
+    local holders = { gm and gm:IsValid() and gm.BPC_PlayerStorage }
+    for i = 1, 1 do
+        local holder = holders[i]
+        if not (holder and holder:IsValid()) then error("could not find the warehouse") end
+        local out = {}
+        holder:GetItemsByID(FName(id), false, false, out)
+        local n = #out
+        if n == 0 and type(out.Items) == "userdata" then
+            local ok, num = pcall(function() return out.Items:GetArrayNum() end)
+            if ok and type(num) == "number" then n = num end
+        end
+        total = total + n
+    end
+    return total
 end
 
 local function cartCount(dm)
@@ -654,6 +694,39 @@ local function restockCheck()
                     if report:find("LOW") then flash("Low stock: " .. typeName .. " " .. variantName .. " (" .. q .. " left)", 8) end
                 end
             end)
+        end
+    end
+    -- Olje, kjølevæske og bremsevæske
+    for _, fluid in ipairs(FLUIDS) do
+        local okFluid, errFluid = pcall(function()
+            local q = bottleCount(fluid.id)
+            local cls, clsName = loadedClass(fluid.path)
+            local key = "fluid/" .. fluid.id
+            local report = string.format("%s: %d bottles", fluid.label, q)
+            if q < Restock.VaeskeUnder then
+                if not Restock.Bestill then
+                    report = report .. " -> LOW"
+                elseif not cls then
+                    report = report .. " -> can't be ordered automatically"
+                elseif restockPending[clsName] or (onTheWay[clsName] or 0) > 0 then
+                    report = report .. " -> on the way"
+                elseif Restock.VaeskeAntall <= cartRoom then
+                    cartRoom = cartRoom - Restock.VaeskeAntall
+                    needs[#needs + 1] = { cls = cls, clsName = clsName, amount = Restock.VaeskeAntall, label = fluid.label }
+                    report = report .. string.format(" -> ORDER %d", Restock.VaeskeAntall)
+                end
+            elseif clsName and restockPending[clsName] then
+                restockPending[clsName] = nil
+            end
+            if lastRestockReport[key] ~= report then
+                lastRestockReport[key] = report
+                log("PÅFYLL " .. report)
+                if report:find("LOW") then flash("Low stock: " .. fluid.label .. " (" .. q .. " bottles)", 8) end
+            end
+        end)
+        if not okFluid and lastRestockReport["fluiderr/" .. fluid.id] ~= tostring(errFluid) then
+            lastRestockReport["fluiderr/" .. fluid.id] = tostring(errFluid)
+            log("PÅFYLL feil for " .. fluid.label .. ": " .. tostring(errFluid))
         end
     end
     -- Glem gamle bestillinger etter 45 minutter hvis de verken er på vei eller levert
@@ -2000,6 +2073,8 @@ local menuRows = {
       end },
     numRow("Restock: alert when below",         Restock, "BestillNaarUnder",        5,   5,   95, resetRestockReports),
     numRow("Restock: amount to order",        Restock, "AntallAaBestille",        10,  10,  100, resetRestockReports),
+    numRow("Fluids: order when below (bottles)", Restock, "VaeskeUnder",           5,   0,   500, resetRestockReports),
+    numRow("Fluids: bottles to order",          Restock, "VaeskeAntall",            5,   5,   100, resetRestockReports),
     { label = "Auto-list finished cars", key = "AutoUtlegging", tbl = AutoList,
       text = function()
           if autoState.blocked then return "STOPPED (Left, then Right = restart)" end
