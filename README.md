@@ -20,7 +20,20 @@ It is a fan project and is not affiliated with the game's developer or publisher
 | List finished cars automatically (normal and dealer cars) | Off | Works |
 | Sell to customers in the store automatically | Off | Works |
 | Crush the whole transporter load, with a trophy for each car (F8) | Common trophy | Works |
-| Low-stock alerts for workshop supplies | On | Works; it does **not** order anything |
+| Low-stock alerts for workshop supplies | On | Works |
+| Order workshop supplies automatically | Off | Works |
+| Deep pockets: more inventory slots | 25 (normal) | Works |
+| Bigger warehouse: more storage space | 1x (normal) | Works |
+
+**Automatic ordering** checks every 30 seconds the variant of each workshop supply (foam, wax, polish,
+sandpaper, putty, finishing and paint) that is selected at its station. When one is below the limit (25), it
+orders 50 through the online shop, and several types go in the same order. The items and the delivery fee are
+paid, and the delivery truck and your warehouse worker handle the rest as usual. It doesn't order the same item
+again until it is on the shelf, and it orders nothing while your own shop cart has items in it. The purchase is
+not shown as its own line in the bank app.
+
+**Deep pockets** sets how many slots your inventory has, from 25 (the normal game) to 200. **Bigger warehouse**
+multiplies the warehouse space you have from upgrades, from 1x (the normal game) to 5x.
 
 **Automatic listing** only uses cars that are parked on a sales spot outside, at 100% technical condition,
 drivable, not already listed, and that have a complete set of photos. All of the car's photos are added.

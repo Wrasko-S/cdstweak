@@ -36,7 +36,7 @@ local Config = {
 
 ------------------------------------------------------------------
 local MOD_NAME = "Wrasko Tweaks"
-local VERSION = "0.27"
+local VERSION = "0.28"
 local TAG = "[CDSTweaks] "
 local function log(msg) print(TAG .. tostring(msg) .. "\n") end
 
@@ -221,6 +221,34 @@ lateHook("/Game/CarDealerSim/Mechanics/CustomerSystem/CustomerSystem.CustomerSys
             local ok, v = pcall(function() return Amount:get() end)
             if not maxHookSeen then maxHookSeen = true; log("GetClientMaxAmount fanget, verdi=" .. tostring(v)) end
             if ok and type(v) == "number" and extra ~= 0 then Amount:set(v + extra) end
+        end)
+
+------------------------------------------------------------------
+-- DYPE LOMMER: flere plasser i inventaret
+-- BP_InventoryComp_C:GetCapacity returnerer alltid 25. Inventarvinduet og spillets egen sjekk for
+-- fullt inventar spør GetCapacity, så returverdien byttes etter at spillet har regnet den ut.
+-- 25 = vanlig spill. Lageret (BPC_PlayerStorage) har sin egen GetCapacity og røres ikke.
+------------------------------------------------------------------
+local Pockets = { Plasser = 25 }
+local pocketHookSeen = false
+lateHook("/Game/CarDealerSim/Inventory/Items/BP_InventoryComp.BP_InventoryComp_C:GetCapacity",
+        function(self, Capacity)
+            local ok, v = pcall(function() return Capacity:get() end)
+            if not pocketHookSeen then pocketHookSeen = true; log("GetCapacity fanget, verdi=" .. tostring(v)) end
+            if ok and type(v) == "number" and Pockets.Plasser > v then Capacity:set(Pockets.Plasser) end
+        end)
+
+-- Større varehus: BPC_PlayerStorage_C:GetCapacity regner ut plassen fra oppgraderingsnivået.
+-- Svaret ganges med valget i menyen (1 = vanlig spill).
+local Storage = { Ganger = 1 }
+local storageHookSeen = false
+lateHook("/Game/CarDealerSim/Mechanics/Storage/BPC_PlayerStorage.BPC_PlayerStorage_C:GetCapacity",
+        function(self, Capacity)
+            local ok, v = pcall(function() return Capacity:get() end)
+            if not storageHookSeen then storageHookSeen = true; log("Lager GetCapacity fanget, verdi=" .. tostring(v)) end
+            if ok and type(v) == "number" and v > 0 and Storage.Ganger > 1 then
+                Capacity:set(math.floor(v * Storage.Ganger))
+            end
         end)
 
 ------------------------------------------------------------------
@@ -442,15 +470,26 @@ onKey(Key.F10, "F10", function()
 end)
 
 ------------------------------------------------------------------
--- AUTO-PÅFYLL AV FORBRUKSVARER  (v0.4: kun PRØVEMODUS – bestiller ingenting ennå)
+-- FORBRUKSVARER: varsel, og automatisk bestilling hvis det er slått på
+-- Bestillingen gjør det samme som nettbutikken (WBP_ShopOnline_CartSummary:PayForOrder):
+-- én produktgjenstand per enhet i handlekurven "CarParts" -> AddNewOrder -> betal varene + DeliveryCost.
+-- Butikken betaler med SpendMoneyAsTransaction, som tar en struktur. Den kan vi ikke sende, så modden
+-- bruker SpendMoney: pengene trekkes, men kjøpet står ikke som egen linje i banken.
+-- Variantnavn i stasjonen -> produkt: Basic=Base, Large/ExtraDurable=Large, RangePlus, EcoFriendly=Eco.
 ------------------------------------------------------------------
 local Restock = {
     Aktiv            = true,
-    Provemodus       = true,  -- true = skriv bare hva som ville blitt bestilt
+    Bestill          = false, -- true = bestill automatisk (menyvalg)
     BestillNaarUnder = 25,    -- bestill når antall av valgt variant er under dette
     AntallAaBestille = 50,
     SjekkSekunder    = 30,
 }
+local CART_NAME = "CarParts"
+local PRODUCT_DIR = "/Game/CarDealerSim/DataAssets/Products/ConsumableMaterials/"
+local PRODUCT_SUFFIX = { Basic = "Base", Large = "Large", ExtraDurable = "Large", RangePlus = "RangePlus", EcoFriendly = "Eco" }
+local PRODUCTS_FIELD = "Products_3_2B1030FE4C3478EE84B40C99395A9476"
+local restockPending = {} -- produktklasse -> { at = os.time() } til lageret er over grensen igjen
+local restockBlocked = nil
 
 local function enumEntries(funcPath, paramName)
     local entries = {}
@@ -473,6 +512,101 @@ local washTypes, variants = nil, nil
 local variantNames = {}
 local lastRestockReport = {}
 
+-- Produktklassen for en type og variant, f.eks. ("SandpaperPutty", "ExtraDurable") -> BP_Product_SandpaperPutty_Large_C
+local function productClass(typeName, variantName)
+    local suffix = PRODUCT_SUFFIX[variantName]
+    if not suffix then return nil end
+    local folder = suffix == "Base" and "" or (suffix .. "/")
+    local name = "BP_Product_" .. typeName .. "_" .. suffix
+    local path = PRODUCT_DIR .. folder .. name .. "." .. name .. "_C"
+    local cls = StaticFindObject(path)
+    if not (cls and cls:IsValid()) then
+        pcall(LoadAsset, PRODUCT_DIR .. folder .. name)
+        cls = StaticFindObject(path)
+    end
+    if cls and cls:IsValid() then return cls, name .. "_C" end
+    return nil
+end
+
+local function cartCount(dm)
+    local out = {}
+    dm:GetCartProducts(FName(CART_NAME), out)
+    local n = #out
+    if n == 0 and type(out.Products) == "userdata" then
+        local ok, num = pcall(function() return out.Products:GetArrayNum() end)
+        if ok and type(num) == "number" then n = num end
+    end
+    return n
+end
+
+-- Hvor mange av hver produktklasse som er bestilt og ennå ikke levert (i kø eller på lastebilen)
+local function productsOnTheWay(dm)
+    local counts = {}
+    for _, field in ipairs({ "OrdersInQueue", "OrdersInDelivery" }) do
+        pcall(function()
+            dm[field]:ForEach(function(_, order)
+                order:get()[PRODUCTS_FIELD]:ForEach(function(_, item)
+                    local obj = item:get()
+                    if obj and obj:IsValid() then
+                        local cls = obj:GetClass():GetFName():ToString()
+                        counts[cls] = (counts[cls] or 0) + 1
+                    end
+                end)
+            end)
+        end)
+    end
+    return counts
+end
+
+-- Bestiller alt i lista i én bestilling. Returnerer nil hvis det gikk, ellers grunnen.
+local function placeRestockOrder(needs)
+    local dm = FindFirstOf("BP_DeliveryManager_C")
+    if not (dm and dm:IsValid()) then return "the delivery system isn't loaded" end
+    local eco = FindFirstOf("BP_EconomySystem_C")
+    if not (eco and eco:IsValid()) then return "the economy system isn't loaded" end
+    if cartCount(dm) ~= 0 then return "your shop cart isn't empty, so nothing was ordered" end
+    local cartIndex = FName(CART_NAME)
+    local total, added = 0, 0
+    for _, need in ipairs(needs) do
+        for _ = 1, need.amount do
+            local item = StaticConstructObject(need.cls, dm)
+            if not (item and item:IsValid()) then error("could not create " .. need.clsName) end
+            if added == 0 or need.price == nil then
+                local out = {}
+                item:GetBuyValue(out)
+                if type(out.Value) ~= "number" or out.Value < 0 then error("could not read the price of " .. need.clsName) end
+                need.price = out.Value
+            end
+            dm:AddItemToCart(item, 1, cartIndex)
+            added = added + 1
+            total = total + need.price
+        end
+    end
+    local inCart = cartCount(dm)
+    local delivery = dm.DeliveryCost
+    if inCart ~= added or type(delivery) ~= "number" then
+        pcall(function() dm:RemoveAllProductsFromCart(cartIndex) end)
+        return string.format("the cart has %d items instead of %d. Nothing was ordered", inCart, added)
+    end
+    total = total + delivery
+    local before = eco.PlayerMoney
+    if before < total then
+        pcall(function() dm:RemoveAllProductsFromCart(cartIndex) end)
+        return string.format("you need $%.0f", total)
+    end
+    log(string.format("PÅFYLL bestiller %d varer for %.0f (frakt %.0f), penger=%.0f", added, total, delivery, before))
+    dm:AddNewOrder(cartIndex)
+    if cartCount(dm) ~= 0 then
+        restockBlocked = "the order was not placed. Check the shop"
+        return restockBlocked
+    end
+    eco:SpendMoney(total + 0.0)
+    local paid = before - eco.PlayerMoney
+    log(string.format("PÅFYLL betalt %.0f av %.0f", paid, total))
+    if math.abs(paid - total) > 0.5 then restockBlocked = string.format("paid $%.0f instead of $%.0f", paid, total) end
+    return nil
+end
+
 local function restockCheck()
     if not Restock.Aktiv then return end
     local cms = FindFirstOf("BP_ConsumableMaterialsSub_C")
@@ -482,27 +616,68 @@ local function restockCheck()
         variants  = enumEntries(SUB .. ":GetConsumableQuantity", "Variant")
         for _, v in ipairs(variants) do variantNames[v.value] = v.name end
     end
+    local dm = FindFirstOf("BP_DeliveryManager_C")
+    local onTheWay = (Restock.Bestill and dm and dm:IsValid()) and productsOnTheWay(dm) or {}
+    local needs, cartRoom = {}, 100 -- butikkens handlekurv tar 100 varer (GetCartCapacity)
     for _, wt in ipairs(washTypes) do
         if not wt.name:find("MAX") and not wt.name:find("None") then
             pcall(function()
                 local sel = cms:GetSelectedVariant(wt.value)
                 local selName = variantNames[sel] or tostring(sel)
-                if sel ~= 0 and not selName:find("None") then
-                    local q = cms:GetConsumableQuantity(wt.value, sel)
-                    local key = wt.name .. "/" .. selName
-                    local report = string.format("%s (%s): %s left", wt.name, selName, tostring(q))
-                    if type(q) == "number" and q < Restock.BestillNaarUnder then
-                        report = report .. string.format(" -> WOULD ORDER %d", Restock.AntallAaBestille)
+                if selName:find("None") then return end
+                local q = cms:GetConsumableQuantity(wt.value, sel)
+                if type(q) ~= "number" then return end
+                local typeName = wt.name:match("E_(%w+)$") or wt.name
+                local variantName = selName:match("::(%w+)$") or selName
+                local cls, clsName = productClass(typeName, variantName)
+                local key = wt.name .. "/" .. selName
+                local report = string.format("%s (%s): %s left", wt.name, selName, tostring(q))
+                if q < Restock.BestillNaarUnder then
+                    if not Restock.Bestill then
+                        report = report .. " -> LOW"
+                    elseif not cls then
+                        report = report .. " -> can't be ordered automatically"
+                    elseif restockPending[clsName] or (onTheWay[clsName] or 0) > 0 then
+                        report = report .. " -> on the way"
+                    elseif Restock.AntallAaBestille <= cartRoom then
+                        cartRoom = cartRoom - Restock.AntallAaBestille
+                        needs[#needs + 1] = { cls = cls, clsName = clsName, amount = Restock.AntallAaBestille,
+                                              label = typeName .. " " .. variantName }
+                        report = report .. string.format(" -> ORDER %d", Restock.AntallAaBestille)
                     end
-                    if lastRestockReport[key] ~= report then
-                        lastRestockReport[key] = report
-                        log("PÅFYLL " .. report)
-                        if report:find("WOULD ORDER") then flash("Restock (test): " .. report, 8) end
-                    end
+                elseif clsName and restockPending[clsName] then
+                    restockPending[clsName] = nil -- levert og satt på lager
+                end
+                if lastRestockReport[key] ~= report then
+                    lastRestockReport[key] = report
+                    log("PÅFYLL " .. report)
+                    if report:find("LOW") then flash("Low stock: " .. typeName .. " " .. variantName .. " (" .. q .. " left)", 8) end
                 end
             end)
         end
     end
+    -- Glem gamle bestillinger etter 45 minutter hvis de verken er på vei eller levert
+    for clsName, pending in pairs(restockPending) do
+        if os.time() - pending.at > 45 * 60 and (onTheWay[clsName] or 0) == 0 then restockPending[clsName] = nil end
+    end
+    if #needs == 0 or restockBlocked then return end
+    local ok, why = pcall(placeRestockOrder, needs)
+    if not ok then
+        log("PÅFYLL feil: " .. tostring(why))
+        restockBlocked = "unexpected error"
+        why = restockBlocked
+    end
+    if why then
+        log("PÅFYLL ikke bestilt: " .. why)
+        flash("Restock: " .. why .. ".", 10)
+        return
+    end
+    local labels = {}
+    for _, need in ipairs(needs) do
+        restockPending[need.clsName] = { at = os.time() }
+        labels[#labels + 1] = need.amount .. " " .. need.label
+    end
+    flash("Restock ordered: " .. table.concat(labels, ", ") .. ".", 10)
 end
 
 every(Restock.SjekkSekunder * 1000, "Påfyll-løkke", restockCheck)
@@ -1810,9 +1985,19 @@ local menuRows = {
     numRow("Boost: customers (x)",              Config,  "BonanzaMultiplikator",    0.5, 1,   10),
     numRow("Boost: extra customer slots",     Config,  "BonanzaEkstraMaksKunder", 1,   0,   10),
     numRow("Boost: duration (minutes)",     Config,  "BonanzaVarighetMinutter", 5,   5,   60),
-    { label = "Restock alerts (test mode)", key = "Aktiv", tbl = Restock,
+    { label = "Restock alerts", key = "Aktiv", tbl = Restock,
       text = function() return onOff(Restock.Aktiv) end,
       change = function(dir) Restock.Aktiv = dir > 0; resetRestockReports() end },
+    { label = "Restock: order automatically", key = "Bestill", tbl = Restock,
+      text = function()
+          if restockBlocked then return "STOPPED: " .. restockBlocked .. " (Left = reset)" end
+          return onOff(Restock.Bestill)
+      end,
+      change = function(dir)
+          Restock.Bestill = dir > 0
+          if dir < 0 then restockBlocked = nil end
+          resetRestockReports()
+      end },
     numRow("Restock: alert when below",         Restock, "BestillNaarUnder",        5,   5,   95, resetRestockReports),
     numRow("Restock: amount to order",        Restock, "AntallAaBestille",        10,  10,  100, resetRestockReports),
     { label = "Auto-list finished cars", key = "AutoUtlegging", tbl = AutoList,
@@ -1843,6 +2028,8 @@ local menuRows = {
           if dir < 0 then AutoSell.AutoSelg, sellState.blocked = false, nil
           elseif not sellState.blocked then AutoSell.AutoSelg = true end
       end },
+    numRow("Inventory slots (25 = normal)",    Pockets, "Plasser",                 25,  25,  200),
+    numRow("Warehouse space (x, 1 = normal)",  Storage, "Ganger",                  1,   1,   5),
     { label = "Text side", key = "TekstVenstre", tbl = Config,
       text = function() return Config.TekstVenstre and "LEFT" or "RIGHT" end,
       change = function(dir) Config.TekstVenstre = dir < 0; placeHud() end },
