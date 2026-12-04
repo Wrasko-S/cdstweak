@@ -36,7 +36,7 @@ local Config = {
 
 ------------------------------------------------------------------
 local MOD_NAME = "Wrasko Tweaks"
-local VERSION = "0.30"
+local VERSION = "0.31"
 local TAG = "[CDSTweaks] "
 local function log(msg) print(TAG .. tostring(msg) .. "\n") end
 
@@ -236,6 +236,266 @@ lateHook("/Game/CarDealerSim/Inventory/Items/BP_InventoryComp.BP_InventoryComp_C
             local ok, v = pcall(function() return Capacity:get() end)
             if not pocketHookSeen then pocketHookSeen = true; log("GetCapacity fanget, verdi=" .. tostring(v)) end
             if ok and type(v) == "number" and Pockets.Plasser > v then Capacity:set(Pockets.Plasser) end
+        end)
+
+-- Automatiseringen: bare observasjon foreløpig. Logger hva plassene svarer, én gang per plass og svar.
+-- Sonetype (E_AutomationZoneType): 0 foto, 1 lakk, 2 vask, 3 karosseri, 4 mekaniker, 5 kompressor, 6 bensin.
+local canRunSeen = {}
+lateHook("/Game/CarDealerSim/OfficeAutomation/BP_ParkingSlot_Automation.BP_ParkingSlot_Automation_C:CanRunAutomatedWork",
+        function(self, Task, CanRun)
+            local ok, info = pcall(function()
+                return string.format("type=%s svar=%s plass=%s", tostring(self:get().ZoneType), tostring(CanRun:get()),
+                    self:get():GetFName():ToString())
+            end)
+            local key = ok and info or ("feil: " .. tostring(info))
+            if not canRunSeen[key] then canRunSeen[key] = true; log("AUTOMASJON sjekk " .. key) end
+        end)
+
+------------------------------------------------------------------
+-- VENT MED MEKANIKEREN NÅR DELER MANGLER (A: enkel pause)
+-- Roboten spør BP_AutomationRoboticManager_C:IsVehicleTempBannedFromAutomation(CarID) når den henter
+-- en bil. Skal bilen til mekanikerverkstedet, og varehuset har for få hele (100 %) av en vanlig deltype,
+-- svarer modden "utestengt". Da blir bilen stående til delene er på lager. Ingenting annet endres.
+------------------------------------------------------------------
+local MechPause = { Vent = false }
+-- Sperre ved inngangen (når bilen legges inn) er av: den slapp inn så mange biler som du hadde deler til 3-4 av.
+-- Pausen skjer i stedet når bilens tur kommer, i IsZoneValidTaskTarget (se under).
+local ENTRY_GATE = false
+-- Hvor mange hele som trengs for én bil i verste fall. Automatiseringen bruker de beste delene på lageret,
+-- også slitte, så det må finnes nok hele til en hel bil, ellers kan den få slitte deler.
+local MECH_PARTS = { Battery = 1, BrakeClips = 4, BrakeDisc = 4, CatalyticConverter = 1, Clutch = 1, Engine = 1,
+                     ExhaustManifold = 1, ExhaustMuffler = 1, ExhaustResonator = 1, FrontShockAbsorber = 2,
+                     RearShockAbsorber = 2, SupsensionArmPin = 2, TailPipe = 1 }
+local STEPS_FIELD = "AutomationSteps_27_0221BC0D4E10347AB0441B8870E085AC"
+local MECH_FIELD = "MechanicalWorkshop_1_9F7E1BF249EC30789F3EB5903A30ED9A"
+local partsCache = { at = -100, missing = {} }
+local mechNote = {}
+
+-- Hele deler (100 %) som faktisk ligger i varehuset, per deltype. Varehuset (BC_ItemContainer) har
+-- Items = stabler (BP_ItemStack) med ItemClass og ItemInstances. Låste stabler (TransferLocked) telles ikke.
+-- NB: en dels "outer" sier ikke om den ligger på lager: deler som er tatt ut eller montert beholder den.
+local function wholePartsInStorage()
+    local counts = {}
+    local gm = FindFirstOf("BP_GameMode_C")
+    local storage = gm and gm:IsValid() and gm.BPC_PlayerStorage
+    if not (storage and storage:IsValid()) then error("could not find the warehouse") end
+    storage.Items:ForEach(function(_, s)
+        local stack = s:get()
+        if not (stack and stack:IsValid()) or stack.TransferLocked == true then return end
+        local cls = stack.ItemClass
+        local name = cls and cls:IsValid() and cls:GetFName():ToString()
+        local base = name and name:match("^BP_Product_CarPart_(%w+)_C$") -- Sport/Race-deler har _ og telles ikke
+        if not base then return end
+        stack.ItemInstances:ForEach(function(_, it)
+            local item = it:get()
+            if item and item:IsValid() and type(item.Durability) == "number" and item.Durability >= 0.999 then
+                counts[base] = (counts[base] or 0) + 1
+            end
+        end)
+    end)
+    return counts
+end
+
+-- SIKRINGER. Bilens sikringer ligger i VehicleInfoObject.FusesState: kart med S_VehicleFuseState
+-- {Installed, Durability, Power}. Power er E_FusePower: 0=5A, 1=10A, 2=15A, 3=20A, 4=25A, 5=30A, 6=40A, 7=50A, 8=60A.
+-- På lager er én BP_Product_Fuse<ampere>_C én sikring (10 per stabel).
+local FUSE_AMPS = { [0] = 5, 10, 15, 20, 25, 30, 40, 50, 60 }
+local fuseReadWarned = false
+local F_INSTALLED = "Installed_1_FE67A71B41D0DCCFF9FF5BA9AB7E9E54"
+local F_DURABILITY = "Durability_5_E5CEF82A49BAFF9F95BAEAB8DB143B18"
+local F_POWER = "Power_9_1FE08BD746ED33BD078DEC9CB08154C1"
+local F_PARTID = "PartID_14_43E0C71045F6642C694B38B4135E891E"
+local TASK_CARID = "CarID_12_63F91AAE40ABB60AF7A71A9D842688B8"
+
+-- Hele sikringer i varehuset per ampere
+local function wholeFusesInStorage()
+    local counts = {}
+    local gm = FindFirstOf("BP_GameMode_C")
+    local storage = gm and gm:IsValid() and gm.BPC_PlayerStorage
+    if not (storage and storage:IsValid()) then error("could not find the warehouse") end
+    storage.Items:ForEach(function(_, s)
+        local stack = s:get()
+        if not (stack and stack:IsValid()) or stack.TransferLocked == true then return end
+        local cls = stack.ItemClass
+        local name = cls and cls:IsValid() and cls:GetFName():ToString()
+        -- Klassene heter BP_Product_Fuse<ampere>_C (sett i varehuset 4. des. 2026)
+        local amps = name and tonumber(name:match("^BP_Product_Fuse(%d+)_C$") or name:match("^BP_ProductFusePack(%d+)_C$"))
+        if not amps then return end
+        stack.ItemInstances:ForEach(function(_, it)
+            local item = it:get()
+            if item and item:IsValid() and type(item.Durability) == "number" and item.Durability >= 0.999 then
+                counts[amps] = (counts[amps] or 0) + 1
+            end
+        end)
+    end)
+    return counts
+end
+
+-- Sikringer bilen må ha nye av, per ampere (mangler eller ikke 100 %)
+local function fuseNeeds(info)
+    local needs, total = {}, 0
+    info.FusesState:ForEach(function(_, v)
+        local st = v:get()
+        local installed, d, p = st[F_INSTALLED], st[F_DURABILITY], st[F_POWER]
+        if installed ~= true or type(d) ~= "number" or d < 0.999 then
+            local amps = FUSE_AMPS[p] or ("?" .. tostring(p))
+            needs[amps] = (needs[amps] or 0) + 1
+            total = total + 1
+        end
+    end)
+    return needs, total
+end
+
+local function findVehicleInfo(carId)
+    for _, info in ipairs(FindAllOf("BP_VehicleInfoObject_C") or {}) do
+        if info:IsValid() then
+            local ok, id = pcall(function()
+                local v = info.CarId
+                return type(v) == "string" and v or v:ToString()
+            end)
+            if ok and id == carId then return info end
+        end
+    end
+    return nil
+end
+
+-- Slitte deler på bilen (for B senere): "PartID 0.63"
+local function wornParts(info)
+    local list = {}
+    info.CarParts:ForEach(function(k, v)
+        local st = v:get()
+        local d = st[F_DURABILITY]
+        if st[F_INSTALLED] ~= true or type(d) ~= "number" or d < 0.999 then
+            local id = st[F_PARTID]
+            list[#list + 1] = string.format("%s %s", id and id:ToString() or k:get():ToString(),
+                type(d) == "number" and string.format("%.2f", d) or "?")
+        end
+    end)
+    return list
+end
+
+-- Deltyper med for få hele i varehuset til én bil (sjekkes høyst hvert 2. sekund)
+local function missingParts()
+    if os.time() - partsCache.at < 2 then return partsCache.missing end
+    local counts = wholePartsInStorage()
+    local missing = {}
+    local names = {}
+    for name in pairs(MECH_PARTS) do names[#names + 1] = name end
+    table.sort(names)
+    for _, name in ipairs(names) do
+        local need, whole = MECH_PARTS[name], counts[name] or 0
+        if whole < need then missing[#missing + 1] = string.format("%s (%d/%d)", name, whole, need) end
+    end
+    partsCache.at, partsCache.missing = os.time(), missing
+    return missing
+end
+
+-- true hvis bilens automatisering skal innom mekanikerverkstedet, nil hvis ukjent
+local function taskNeedsMechanic(arm, carId)
+    local found = nil
+    for _, mapName in ipairs({ "AUTOMATION TASKS MAP", "UndergroundAutomationTasks" }) do
+        pcall(function()
+            arm[mapName]:ForEach(function(k, v)
+                if found == nil and k:get():ToString() == carId then
+                    local steps = v:get()[STEPS_FIELD]
+                    local flag = steps and steps[MECH_FIELD]
+                    if type(flag) == "boolean" then found = flag end
+                end
+            end)
+        end)
+        if found ~= nil then break end
+    end
+    return found
+end
+
+lateHook("/Game/CarDealerSim/OfficeAutomation/BP_AutomationRoboticManager.BP_AutomationRoboticManager_C:IsVehicleTempBannedFromAutomation",
+        function(self, CarId, IsBanned)
+            if not MechPause.Vent or not ENTRY_GATE then return end
+            local ok, err = pcall(function()
+                if IsBanned:get() == true then return end
+                local carId = CarId:get():ToString()
+                local needs = taskNeedsMechanic(self:get(), carId)
+                if mechNote["seen:" .. carId] ~= tostring(needs) then
+                    mechNote["seen:" .. carId] = tostring(needs)
+                    log("MEKANIKER sjekker " .. carId:sub(1, 8) .. ": skal til mekaniker=" .. tostring(needs))
+                end
+                -- Spørsmålet stilles når bilen legges inn i automatiseringen, før oppgaven finnes (nil).
+                -- Da vet vi ikke om den skal til mekanikeren, så den stoppes også (ønsket: heller stoppe alt).
+                if needs == false then return end
+                local missing = missingParts()
+                if #missing == 0 then
+                    if mechNote[carId] then log("MEKANIKER " .. carId:sub(1, 8) .. " får kjøre, delene er på lager"); mechNote[carId] = nil end
+                    return
+                end
+                IsBanned:set(true)
+                local list = table.concat(missing, ", ")
+                if mechNote[carId] ~= list then
+                    mechNote[carId] = list
+                    log("MEKANIKER venter med " .. carId:sub(1, 8) .. ": ingen hele " .. list)
+                    flash("Mechanic awaits parts.", 8)
+                end
+            end)
+            if not ok then log("MEKANIKER feil: " .. tostring(err)) end
+        end)
+
+-- Når bilens tur kommer: manageren spør IsZoneValidTaskTarget(oppgave, sone, sonetype, ut bWanted, ut bAndCanRun)
+-- for hver sone. Sonetype 4 er mekanikerverkstedet. Mangler hele deler, settes bAndCanRun til false:
+-- bilen er fortsatt ønsket der, men må vente. bWanted røres ikke, ellers ville den hoppet over mekanikeren.
+local zoneSeen = {}
+lateHook("/Game/CarDealerSim/OfficeAutomation/BP_AutomationRoboticManager.BP_AutomationRoboticManager_C:IsZoneValidTaskTarget",
+        function(self, Task, Zone, ZoneType, Wanted, CanRun)
+            local ok, err = pcall(function()
+                local zt = ZoneType:get()
+                local wanted, canRun = Wanted:get(), CanRun:get()
+                local key = string.format("type=%s wanted=%s canrun=%s", tostring(zt), tostring(wanted), tostring(canRun))
+                if not zoneSeen[key] then zoneSeen[key] = true; log("AUTOMASJON sone-sjekk " .. key) end
+                if not MechPause.Vent or zt ~= 4 or wanted ~= true or canRun ~= true then return end
+                local missing = {}
+                for _, m in ipairs(missingParts()) do missing[#missing + 1] = m end
+                local carId = "?"
+                -- Sikringer sjekkes per bil: har lageret hele sikringer av de størrelsene akkurat denne bilen trenger?
+                local okCar, errCar = pcall(function()
+                    carId = Task:get()[TASK_CARID]
+                    carId = type(carId) == "string" and carId or (carId and carId:ToString()) or "?"
+                    local info = carId and findVehicleInfo(carId)
+                    if not info then
+                        if mechNote.noinfo ~= carId then mechNote.noinfo = carId; log("MEKANIKER fant ikke bilen " .. tostring(carId)) end
+                        return
+                    end
+                    local needs = fuseNeeds(info)
+                    local stock = wholeFusesInStorage()
+                    for amps, n in pairs(needs) do
+                        local have = stock[amps] or 0
+                        if have < n then missing[#missing + 1] = string.format("Fuse %sA (%d/%d)", tostring(amps), have, n) end
+                    end
+                    if not mechNote["worn:" .. carId] then
+                        mechNote["worn:" .. carId] = true
+                        local okWorn, worn = pcall(wornParts, info)
+                        if okWorn then
+                            log("MEKANIKER bil " .. carId:sub(1, 8) .. " slitte deler: " .. table.concat(worn, ", "))
+                        elseif not mechNote.wornWarned then
+                            mechNote.wornWarned = true
+                            log("MEKANIKER kunne ikke lese bilens deler (kun logging): " .. tostring(worn))
+                        end
+                    end
+                end)
+                if not okCar then log("MEKANIKER bil-feil: " .. tostring(errCar)) end
+                -- Én melding per bil når den begynner å vente eller mangler noe nytt, ikke ved hver sjekk
+                local key = "wait:" .. carId
+                if #missing == 0 then
+                    if mechNote[key] then log("MEKANIKER " .. carId:sub(1, 8) .. " får kjøre, delene er på lager"); mechNote[key] = nil end
+                    return
+                end
+                CanRun:set(false)
+                local list = table.concat(missing, ", ")
+                if mechNote[key] ~= list then
+                    local first = mechNote[key] == nil
+                    mechNote[key] = list
+                    log("MEKANIKER " .. carId:sub(1, 8) .. " venter: ingen hele " .. list)
+                    if first then flash("Mechanic awaits parts.", 8) end -- detaljene står i loggen
+                end
+            end)
+            if not ok then log("MEKANIKER sone-feil: " .. tostring(err)) end
         end)
 
 -- Større varehus: BPC_PlayerStorage_C:GetCapacity regner ut plassen fra oppgraderingsnivået.
@@ -1078,6 +1338,105 @@ onKey(Key.F9, "F9", function()
     if not ok then log("KUNDER feil: " .. tostring(err)) end
     ok, err = pcall(dumpTrophies)
     if not ok then log("TROFE feil: " .. tostring(err)) end
+    -- Automatiseringen: hvilke stasjoner er registrert, og hvilke funksjoner har de (for pause ved delemangel)
+    ok, err = pcall(function()
+        local arm = FindFirstOf("BP_AutomationRoboticManager_C")
+        if not (arm and arm:IsValid()) then log("AUTOMASJON fant ikke manageren"); return end
+        local seen = {}
+        arm["ODERED AUTOMATED ZONES"]:ForEach(function(i, z)
+            local zone = z:get()
+            if zone and zone:IsValid() then
+                local cls = zone:GetClass()
+                local name = cls:GetFName():ToString()
+                log(string.format("AUTOMASJON stasjon %d: %s (%s)", i, name, zone:GetFullName()))
+                if not seen[name] then seen[name] = true; dumpClassFunctions(cls, "Automat") end
+            end
+        end)
+    end)
+    if not ok then log("AUTOMASJON feil: " .. tostring(err)) end
+    -- Bremsedeler: hvor de ligger og hvor hele de er (for pause ved delemangel)
+    ok, err = pcall(function()
+        for _, cls in ipairs({ "BP_Product_CarPart_BrakeDisc_C", "BP_Product_CarPart_BrakeClips_C" }) do
+            local byOuter = {}
+            for _, item in ipairs(FindAllOf(cls) or {}) do
+                if item:IsValid() then
+                    local outer = item:GetOuter()
+                    local where = outer and outer:IsValid() and outer:GetClass():GetFName():ToString() or "?"
+                    local d = item.Durability
+                    local key = where .. " durability=" .. (type(d) == "number" and string.format("%.2f", d) or tostring(d))
+                    byOuter[key] = (byOuter[key] or 0) + 1
+                end
+            end
+            for key, n in pairs(byOuter) do log(string.format("BREMSER %s: %d stk i %s", cls, n, key)) end
+            local gm = FindFirstOf("BP_GameMode_C")
+            local first = (FindAllOf(cls) or {})[1]
+            if first and first:IsValid() then dumpClassProps(first:GetClass()) end
+        end
+    end)
+    if not ok then log("BREMSER feil: " .. tostring(err)) end
+    ok, err = pcall(function()
+        local base = { "Battery", "BrakeClips", "BrakeDisc", "CatalyticConverter", "Clutch", "Engine", "ExhaustManifold",
+                       "ExhaustMuffler", "ExhaustResonator", "FrontShockAbsorber", "Intercooler", "RearShockAbsorber",
+                       "SupsensionArmPin", "TailPipe", "Windshield" }
+        local whole, worn = {}, {} -- whole[klasse] = antall hele i varehuset; worn[bil-info-navn] = { "klasse 0.63", ... }
+        for _, b in ipairs(base) do
+            for _, suffix in ipairs({ "", "_Sport", "_Race" }) do
+                local cls = "BP_Product_CarPart_" .. b .. suffix .. "_C"
+                for _, item in ipairs(FindAllOf(cls) or {}) do
+                    if item:IsValid() then
+                        local outer = item:GetOuter()
+                        local where = outer and outer:IsValid() and outer:GetClass():GetFName():ToString() or "?"
+                        local d = item.Durability
+                        if type(d) == "number" then
+                            if where == "BPC_PlayerStorage_C" and d >= 0.999 then
+                                whole[cls] = (whole[cls] or 0) + 1
+                            elseif where == "BP_VehicleInfoObject_C" and d < 0.999 then
+                                local key = outer:GetFullName()
+                                worn[key] = worn[key] or {}
+                                table.insert(worn[key], string.format("%s %.2f", cls:gsub("BP_Product_CarPart_", ""):gsub("_C$", ""), d))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        local parts = {}
+        for cls, n in pairs(whole) do parts[#parts + 1] = cls:gsub("BP_Product_CarPart_", ""):gsub("_C$", "") .. "=" .. n end
+        table.sort(parts)
+        log("DELER hele (etter outer, kan telle for mye): " .. table.concat(parts, ", "))
+        local real, list = wholePartsInStorage(), {}
+        for name, n in pairs(real) do list[#list + 1] = name .. "=" .. n end
+        table.sort(list)
+        log("DELER hele i varehuset (stabler): " .. table.concat(list, ", "))
+        log("DELER mangler til én bil: " .. table.concat(missingParts(), ", "))
+        -- Sikringer: alle stabler i varehuset med "Fuse" i klassenavnet, antall og prosent
+        local gmF = FindFirstOf("BP_GameMode_C")
+        gmF.BPC_PlayerStorage.Items:ForEach(function(_, s2)
+            local stack = s2:get()
+            if not (stack and stack:IsValid()) then return end
+            local cls = stack.ItemClass
+            local name = cls and cls:IsValid() and cls:GetFName():ToString() or "?"
+            if not name:find("Fuse") then return end
+            local n, durs = 0, {}
+            stack.ItemInstances:ForEach(function(_, it)
+                local item = it:get()
+                n = n + 1
+                if #durs < 3 and item and item:IsValid() then durs[#durs + 1] = tostring(item.Durability) end
+            end)
+            log(string.format("SIKRING stabel %s: %d stk, låst=%s, prosent=%s", name, n, tostring(stack.TransferLocked),
+                table.concat(durs, "/")))
+        end)
+        local fs, fl = wholeFusesInStorage(), {}
+        for a, n in pairs(fs) do fl[#fl + 1] = a .. "A=" .. n end
+        log("SIKRING hele i varehuset: " .. table.concat(fl, ", "))
+        local cars = 0
+        for key, list in pairs(worn) do
+            cars = cars + 1
+            if cars <= 40 then log("DELER slitt på " .. key:match("[^.]+$") .. ": " .. table.concat(list, ", ")) end
+        end
+        log("DELER biler med slitte deler: " .. cars)
+    end)
+    if not ok then log("DELER feil: " .. tostring(err)) end
     ok, err = pcall(listingDryRun)
     if not ok then log("UTLEGGING feil: " .. tostring(err)) end
     log("===== DUMP2 SLUTT =====")
@@ -1228,6 +1587,13 @@ local function findCarToList(gm, eco)
             info:GetTechnicalCondition(tScore, tDrive)
             if type(tScore.Score) ~= "number" or tScore.Score < 0.9999 then return skip("not 100%") end
             if tDrive.IsDrivable ~= true or veh:CanDriveVehicle(false) ~= true then return skip("not drivable") end
+            -- Spillet regner tilstanden som 100 % selv med ødelagte sikringer, så de sjekkes for seg
+            local okFuses, _, brokenFuses = pcall(fuseNeeds, info)
+            if okFuses and brokenFuses > 0 then return skip(brokenFuses .. " fuses not 100%") end
+            if not okFuses and not fuseReadWarned then
+                fuseReadWarned = true
+                log("AUTO kunne ikke lese sikringene: " .. tostring(brokenFuses == nil and _ or brokenFuses))
+            end
             local paths, tex, points, studio = readPhotos(eco, id)
             if points ~= info.CapturedPointsMax then return skip("photos cover " .. points .. " points") end
             local price, base, value = priceFor(info, points, studio, dealer)
@@ -2206,6 +2572,9 @@ local menuRows = {
           if dir < 0 then AutoSell.AutoSelg, sellState.blocked = false, nil
           elseif not sellState.blocked then AutoSell.AutoSelg = true end
       end },
+    { label = "Automation: wait for missing parts", key = "Vent", tbl = MechPause,
+      text = function() return onOff(MechPause.Vent) end,
+      change = function(dir) MechPause.Vent = dir > 0; partsCache.at = -100; mechNote = {} end },
     numRow("Inventory slots (25 = normal)",    Pockets, "Plasser",                 25,  25,  200),
     numRow("Warehouse space (x, 1 = normal)",  Storage, "Ganger",                  1,   1,   5),
     { label = "Text side", key = "TekstVenstre", tbl = Config,

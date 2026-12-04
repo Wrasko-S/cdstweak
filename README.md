@@ -25,6 +25,15 @@ It is a fan project and is not affiliated with the game's developer or publisher
 | Deep pockets: more inventory slots | 25 (normal) | Works |
 | Bigger warehouse: more storage space | 1x (normal) | Works |
 | Refill the fuel tanks at the dealership | Off | Works |
+| Automation waits at the mechanic when parts are missing | Off | Works |
+
+**Mechanic waits for parts:** when automation is about to send a car to the mechanical workshop, the mod checks
+the warehouse first. If it doesn't have enough whole (100%) parts for one car (4 brake discs, 4 brake calipers,
+2 of each shock absorber and suspension pin, 1 battery, engine, clutch and each exhaust part), or not enough
+whole fuses of the sizes that car needs, the car stays in the queue with the message "Mechanic awaits parts."
+It goes in as soon as the parts are on the shelf, for example from a delivery or the part repair machine.
+Parts and fuses in your own inventory don't count, because automation only uses the warehouse. Turn it on with
+"Automation: wait for missing parts".
 
 **Automatic ordering** checks every 30 seconds the variant of each workshop supply (foam, wax, polish,
 sandpaper, putty, finishing and paint) that is selected at its station. When one is below the limit (25), it
@@ -45,8 +54,8 @@ have to drive the mobile tank back and forth. The limit and the fee can be chang
 multiplies the warehouse space you have from upgrades, from 1x (the normal game) to 5x.
 
 **Automatic listing** only uses cars that are parked on a sales spot outside, at 100% technical condition,
-drivable, not already listed, and that have a complete set of photos. All of the car's photos are added. Cars
-that were taken back because the buyer stopped paying installments are listed again too.
+drivable, not already listed, with all fuses whole, and that have a complete set of photos. All of the car's
+photos are added. Cars that were taken back because the buyer stopped paying installments are listed again too.
 
 - **Normal cars:** 110% of the market value with photos and warranty. Fixed price, installments, online sale
   and warranty are turned on.
