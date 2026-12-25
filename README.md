@@ -48,14 +48,21 @@ fewer than 5. Both numbers can be changed in the menu.
 
 **Fuel tank refill** fills the three underground tanks behind the dealership's fuel pump when they are below
 25% together. You pay the gas station's price per litre plus a delivery fee ($2,000 by default), so you no longer
-have to drive the mobile tank back and forth. The limit and the fee can be changed in the menu.
+have to drive the mobile tank back and forth. The limit and the fee can be changed in the menu. The mod waits until the tank has
+been low for two minutes, so it never pays while the game is still loading your save.
 
 **Deep pockets** sets how many slots your inventory has, from 25 (the normal game) to 200. **Bigger warehouse**
 multiplies the warehouse space you have from upgrades, from 1x (the normal game) to 5x.
 
 **Automatic listing** only uses cars that are parked on a sales spot outside, at 100% technical condition,
-drivable, not already listed, with all fuses whole, and that have a complete set of photos. All of the car's
-photos are added. Cars that were taken back because the buyer stopped paying installments are listed again too.
+drivable, not already listed, and whose photos together cover all photo points (one photo or several). All of
+the car's photos are added. Cars that were taken back because the buyer stopped paying installments are listed
+again too.
+
+Just before a car is listed, broken fuses and dirty license plates are replaced with real parts from your
+warehouse: one fuse of the right size per broken fuse, and one carplate kit per car. The game's mechanic leaves
+broken 5A fuses in place, and cars in perfect condition are never sent to the body shop for new plates, so this
+keeps such cars from getting stuck. If the part is not in the warehouse, the car waits.
 
 - **Normal cars:** 110% of the market value with photos and warranty. Fixed price, installments, online sale
   and warranty are turned on.

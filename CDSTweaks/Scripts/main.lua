@@ -36,7 +36,7 @@ local Config = {
 
 ------------------------------------------------------------------
 local MOD_NAME = "Wrasko Tweaks"
-local VERSION = "0.31"
+local VERSION = "0.32"
 local TAG = "[CDSTweaks] "
 local function log(msg) print(TAG .. tostring(msg) .. "\n") end
 
@@ -333,7 +333,7 @@ end
 
 -- Sikringer bilen må ha nye av, per ampere (mangler eller ikke 100 %)
 local function fuseNeeds(info)
-    local needs, total = {}, 0
+    local needs, total, detail = {}, 0, {}
     info.FusesState:ForEach(function(_, v)
         local st = v:get()
         local installed, d, p = st[F_INSTALLED], st[F_DURABILITY], st[F_POWER]
@@ -341,9 +341,11 @@ local function fuseNeeds(info)
             local amps = FUSE_AMPS[p] or ("?" .. tostring(p))
             needs[amps] = (needs[amps] or 0) + 1
             total = total + 1
+            detail[#detail + 1] = string.format("%sA %s %s", tostring(amps),
+                installed == true and "inne" or "mangler", type(d) == "number" and string.format("%.3f", d) or "?")
         end
     end)
-    return needs, total
+    return needs, total, table.concat(detail, ", ")
 end
 
 local function findVehicleInfo(carId)
@@ -1023,7 +1025,7 @@ every(Restock.SjekkSekunder * 1000, "Påfyll-løkke", restockCheck)
 -- WBP_FuelWidget) pluss en leveringsavgift. Betales med SpendMoney, så det blir ikke en linje i banken.
 ------------------------------------------------------------------
 local FuelTank = { Fyll = false, UnderProsent = 25, Levering = 2000 }
-local fuelTankNote, fuelTankBlocked = nil, nil
+local fuelTankNote, fuelTankBlocked, fuelLowSince = nil, nil, nil
 local FUEL_WIDGET = "/Game/CarDealerSim/Mechanics/RepairZone/Refuel/WBP_FuelWidget"
 
 local function fuelNote(note)
@@ -1056,7 +1058,15 @@ local function fuelTankCheck()
     if capacity <= 0 then return fuelNote("tankene har ingen kapasitet") end
     local percent = total / capacity * 100
     if percent >= FuelTank.UnderProsent then
-        return fuelNote(string.format("%.0f av %.0f liter (%.0f %%)", total, capacity, percent))
+        fuelLowSince = nil
+        return fuelNote(string.format("%.0f av %.0f liter (%.0f %%), tank 1/2/3: %.0f/%.0f, %.0f/%.0f, %.0f/%.0f",
+            total, capacity, percent, fuel[1], max[1], fuel[2], max[2], fuel[3], max[3]))
+    end
+    -- Rett etter oppstart leser tanken 0 liter til lagringen er lastet, og da ville vi betalt for en full tank
+    -- som spillet straks overskriver. Fyll derfor bare når tanken har vært lav i minst 2 minutter.
+    if not fuelLowSince then fuelLowSince = os.time() end
+    if os.time() - fuelLowSince < 120 then
+        return fuelNote(string.format("lav (%.0f av %.0f liter), venter 2 min før påfylling", total, capacity))
     end
     local price = fuelPrice()
     if not price then return fuelNote("fant ikke literprisen, fyller ikke") end
@@ -1084,6 +1094,7 @@ local function fuelTankCheck()
     if math.abs(paid - cost) > 0.5 then fuelTankBlocked = string.format("paid $%.0f instead of $%.0f", paid, cost) end
     flash(string.format("Fuel tank refilled: %.0f liters for $%.0f (incl. $%.0f delivery).", liters, cost, FuelTank.Levering), 10)
     fuelTankNote = nil
+    fuelLowSince = nil
 end
 
 every(30000, "Drivstoff-løkke", function()
@@ -1436,6 +1447,45 @@ onKey(Key.F9, "F9", function()
         end
         log("DELER biler med slitte deler: " .. cars)
     end)
+    -- Skilt: hvilke biler har ikke rene skilt, hvor mange skiltsett ligger i varehuset, og hva tar spillets funksjoner
+    ok, err = pcall(function()
+        local dirty, total = {}, 0
+        for _, info in ipairs(FindAllOf("BP_VehicleInfoObject_C") or {}) do
+            if info:IsValid() and info.PlayerOwned == true then
+                total = total + 1
+                if info.CarplateCleaned ~= true then
+                    local id = info.CarId
+                    id = type(id) == "string" and id or id:ToString()
+                    dirty[#dirty + 1] = id:sub(1, 8) .. " (" .. tostring(info.CarplateCleaned) .. ")"
+                end
+            end
+        end
+        log(string.format("SKILT %d av %d egne biler har ikke rene skilt: %s", #dirty, total, table.concat(dirty, ", ")))
+        local kits = 0
+        local gm = FindFirstOf("BP_GameMode_C")
+        local storage = gm and gm:IsValid() and gm.BPC_PlayerStorage
+        if storage and storage:IsValid() then
+            storage.Items:ForEach(function(_, sv)
+                local stack = sv:get()
+                local cls = stack and stack:IsValid() and stack.ItemClass
+                local name = cls and cls:IsValid() and cls:GetFName():ToString() or ""
+                if name:find("Carplate") then
+                    stack.ItemInstances:ForEach(function() kits = kits + 1 end)
+                end
+            end)
+        end
+        log("SKILT skiltsett i varehuset: " .. kits)
+        for _, path in ipairs({
+            "/Game/CarDealerSim/Core/Vehicle/BP_VehicleBase.BP_VehicleBase_C:ClearCarplates",
+            "/Game/CarDealerSim/Core/Vehicle/BP_VehicleBase.BP_VehicleBase_C:CanWorkerReplaceCarplates",
+            "/Game/CarDealerSim/Core/Vehicle/BP_VehicleBase.BP_VehicleBase_C:CanInteractWithCarplate",
+            "/Game/CarDealerSim/Mechanics/Workers/BP_Worker_BodyWorkshop.BP_Worker_BodyWorkshop_C:DoesPlayerStorageHasUsablePlates",
+        }) do
+            local fn = StaticFindObject(path)
+            if fn and fn:IsValid() then dumpFunction(fn, path:match(":(.+)$")) else log("SKILT fant ikke " .. path:match(":(.+)$")) end
+        end
+    end)
+    if not ok then log("SKILT feil: " .. tostring(err)) end
     if not ok then log("DELER feil: " .. tostring(err)) end
     ok, err = pcall(listingDryRun)
     if not ok then log("UTLEGGING feil: " .. tostring(err)) end
@@ -1486,6 +1536,61 @@ local function asString(v)
 end
 
 -- Returnerer stier, teksturer, dekkede punkter og om bildene er fra fotostudio. Kaster feil hvis noe mangler.
+-- Samlet antall fotopunkter for en bil, fra alle bildene til sammen. nil hvis det ikke kan leses.
+local photoPointsNoted, pointsSigDumped, pointsFnFailed = {}, false, false
+local function tagNames(container)
+    local names = {}
+    if not container then return names end
+    local ok = pcall(function()
+        local arr = container.GameplayTags or container
+        arr:ForEach(function(_, t)
+            local tag = t:get()
+            local n = tag and tag.TagName
+            n = n and (type(n) == "string" and n or n:ToString())
+            if n and n ~= "" and n ~= "None" then names[#names + 1] = n end
+        end)
+    end)
+    if not ok then return {} end
+    return names
+end
+
+local function pointsForCar(eco, carId, photos)
+    if not pointsSigDumped then
+        pointsSigDumped = true
+        pcall(function()
+            local fn = StaticFindObject("/Game/CarDealerSim/Core/Game/BP_EconomySystem.BP_EconomySystem_C:GetPointsCapturedForCar")
+            if fn and fn:IsValid() then dumpFunction(fn, "BP_EconomySystem:GetPointsCapturedForCar") end
+        end)
+    end
+    -- 1) Spillets egen funksjon
+    if not pointsFnFailed then
+        -- Spillet godtar bare to argumenter: bil-ID og én tabell som fylles med PointsCaptured
+        local out1, out2 = {}, {}
+        local ok, ret = pcall(function() return eco:GetPointsCapturedForCar(carId, out1) end)
+        if ok then
+            for _, o in ipairs({ out1, out2 }) do
+                for _, v in pairs(o) do if type(v) == "number" then return v end end
+            end
+            if type(ret) == "number" then return ret end
+        else
+            pointsFnFailed = true
+            log("BILDER GetPointsCapturedForCar feilet: " .. tostring(ret))
+        end
+    end
+    -- 2) Slå sammen punktene fra hvert bilde
+    local seen, n = {}, 0
+    for i = 1, #photos do
+        local photo = unwrap(photos[i])
+        if photo and photo:IsValid() then
+            for _, name in ipairs(tagNames(photo.CapturedTags)) do
+                if not seen[name] then seen[name] = true; n = n + 1 end
+            end
+        end
+    end
+    if n > 0 then return n end
+    return nil
+end
+
 local function readPhotos(eco, carId)
     local photos, textures = {}, {}
     eco:GetPhotosForCar(carId, photos)
@@ -1501,6 +1606,16 @@ local function readPhotos(eco, carId)
         studio = studio or photo.MadeByPhotoStudio
     end
     if #paths == 0 or #textures ~= #paths then error("photos: " .. #paths .. ", textures: " .. #textures) end
+    -- Flere bilder kan dekke punktene til sammen. Spør spillet om samlet antall, ellers slå sammen punktlistene.
+    local best = points
+    local total = pointsForCar(eco, carId, photos)
+    if type(total) == "number" and total > points then points = total end
+    local noteKey = carId .. "#" .. #paths
+    if not photoPointsNoted[noteKey] then
+        photoPointsNoted[noteKey] = true
+        log(string.format("BILDER %s: %d bilder, beste enkeltbilde %d punkter, samlet %s, bruker %d",
+            carId:sub(1, 8), #paths, best, tostring(total), points))
+    end
     return paths, tex, points, studio
 end
 
@@ -1557,6 +1672,137 @@ end
 local repoNoted = {}
 
 -- Finner en ferdig bil, enten vanlig bil eller dealerbil
+-- ===== Skilt og sikringer fra lageret rett før utlegging =====
+-- Spillets mekaniker lar ødelagte 5A-sikringer sitte, og strøkne biler sendes aldri innom body shop for nye skilt.
+-- Før en bil legges ut byttes slike med ekte deler fra varehuset. Finnes ikke delen, venter bilen.
+local swapSigDumped = false
+local swapNoted = {}
+local function swapLog(key, msg)
+    if swapNoted[key] then return end
+    swapNoted[key] = true
+    log(msg)
+end
+local function storageOf()
+    local gm = FindFirstOf("BP_GameMode_C")
+    local storage = gm and gm:IsValid() and gm.BPC_PlayerStorage
+    if not (storage and storage:IsValid()) then error("could not find the warehouse") end
+    return storage
+end
+
+-- Hele sikringer av én størrelse i varehuset: liste med item-objekter
+local function wholeFuseItems(storage, amps)
+    local items = {}
+    storage.Items:ForEach(function(_, sv)
+        local stack = sv:get()
+        if not (stack and stack:IsValid()) then return end
+        local cls = stack.ItemClass
+        local name = cls and cls:IsValid() and cls:GetFName():ToString() or ""
+        local a = name:match("^BP_Product_Fuse(%d+)_C$")
+        if a ~= tostring(amps) then return end
+        stack.ItemInstances:ForEach(function(_, it)
+            local item = it:get()
+            if item and item:IsValid() and type(item.Durability) == "number" and item.Durability >= 0.999 then
+                items[#items + 1] = item
+            end
+        end)
+    end)
+    return items
+end
+
+local function plateKitCount(storage)
+    local n = 0
+    storage.Items:ForEach(function(_, sv)
+        local stack = sv:get()
+        if not (stack and stack:IsValid()) then return end
+        local cls = stack.ItemClass
+        local name = cls and cls:IsValid() and cls:GetFName():ToString() or ""
+        if name == "BP_Product_CarplatesKit_C" then stack.ItemInstances:ForEach(function() n = n + 1 end) end
+    end)
+    return n
+end
+
+-- Fjerner ett item fra varehuset. Sant bare hvis antallet faktisk gikk ned med én.
+local function removeFromStorage(storage, item, amps)
+    if not swapSigDumped then
+        swapSigDumped = true
+        pcall(function()
+            local fn = StaticFindObject("/Game/CarDealerSim/Mechanics/Container/BC_ItemContainer.BC_ItemContainer_C:RemoveItem")
+            if fn and fn:IsValid() then dumpFunction(fn, "BC_ItemContainer:RemoveItem") end
+        end)
+    end
+    local before = #wholeFuseItems(storage, amps)
+    local tries = {
+        function() storage:RemoveItem(item, {}) end,
+        function() storage:RemoveItem(item) end,
+    }
+    for i, try in ipairs(tries) do
+        local ok, err = pcall(try)
+        if not ok then log("BYTTE RemoveItem forsøk " .. i .. " feilet: " .. tostring(err)) end
+        local after = #wholeFuseItems(storage, amps)
+        if after == before - 1 then return true end
+        if after < before - 1 then log("BYTTE advarsel: " .. (before - after) .. " sikringer forsvant") return true end
+    end
+    return false
+end
+
+-- Bytter ødelagte/manglende sikringer på bilen med hele fra lageret. Returnerer nil eller grunnen til at det stoppet.
+local function swapFuses(info, short)
+    local storage = storageOf()
+    local bad = {}
+    info.FusesState:ForEach(function(k, v)
+        local st = v:get()
+        local d = st[F_DURABILITY]
+        if st[F_INSTALLED] ~= true or type(d) ~= "number" or d < 0.999 then
+            bad[#bad + 1] = { st = st, amps = FUSE_AMPS[st[F_POWER]], d = d, inst = st[F_INSTALLED] }
+        end
+    end)
+    for _, b in ipairs(bad) do
+        if not b.amps then return "unknown fuse size" end
+        local items = wholeFuseItems(storage, b.amps)
+        if #items == 0 then return "no whole " .. b.amps .. "A fuse in storage" end
+        -- Sett sikringen hel, og sjekk at det faktisk ble lagret på bilen (én færre som ikke er hel)
+        local _, badBefore = fuseNeeds(info)
+        b.st[F_DURABILITY] = 1.0
+        b.st[F_INSTALLED] = true
+        local _, badAfter = fuseNeeds(info)
+        if badAfter ~= badBefore - 1 then
+            b.st[F_DURABILITY] = b.d
+            b.st[F_INSTALLED] = b.inst
+            swapLog(short .. "fuse", "BYTTE " .. short .. ": kunne ikke endre sikringen på bilen, ingenting trukket")
+            return "could not change the fuse"
+        end
+        if not removeFromStorage(storage, items[1], b.amps) then
+            -- Tilbake slik den var, så ingenting blir gratis
+            b.st[F_DURABILITY] = b.d
+            b.st[F_INSTALLED] = b.inst
+            swapLog(short .. "take", "BYTTE " .. short .. ": fikk ikke trukket " .. b.amps .. "A fra lageret, sikringen er satt tilbake")
+            return "could not take a fuse from storage"
+        end
+        log(string.format("BYTTE %s: %dA-sikring byttet (var %s), én trukket fra lageret", short, b.amps,
+            type(b.d) == "number" and string.format("%.2f", b.d) or "mangler"))
+    end
+    return nil
+end
+
+-- Setter på nye skilt med spillets egen funksjon, som selv trekker ett skiltsett fra lageret
+local function swapPlates(veh, info, short)
+    if info.CarplateCleaned == true then return nil end
+    local storage = storageOf()
+    local before = plateKitCount(storage)
+    if before == 0 then return "no plate kit in storage" end
+    veh:ClearCarplates(true, true, true)
+    local after = plateKitCount(storage)
+    if info.CarplateCleaned ~= true then
+        swapLog(short .. "plate", string.format("BYTTE %s: skiltene ble ikke byttet (skiltsett %d -> %d)", short, before, after))
+        return "plates not replaced"
+    end
+    if after ~= before - 1 then
+        log(string.format("BYTTE %s: advarsel, skiltsett %d -> %d", short, before, after))
+    end
+    log(string.format("BYTTE %s: nye skilt, skiltsett på lager %d -> %d", short, before, after))
+    return nil
+end
+
 local function findCarToList(gm, eco)
     local reasons = {}
     for _, slot in ipairs(FindAllOf("BP_ParkingSlot_C") or {}) do
@@ -1583,13 +1829,22 @@ local function findCarToList(gm, eco)
                 repoNoted[id] = true
                 log("AUTO " .. short .. " har bilder fra en gammel annonse, men ingen annonse nå (trolig tatt tilbake)")
             end
+            local okPl, plateWhy = pcall(swapPlates, veh, info, short)
+            if not okPl then return skip("plate check error: " .. tostring(plateWhy)) end
+            if plateWhy then return skip(plateWhy) end
             local tScore, tDrive = {}, {}
             info:GetTechnicalCondition(tScore, tDrive)
             if type(tScore.Score) ~= "number" or tScore.Score < 0.9999 then return skip("not 100%") end
             if tDrive.IsDrivable ~= true or veh:CanDriveVehicle(false) ~= true then return skip("not drivable") end
             -- Spillet regner tilstanden som 100 % selv med ødelagte sikringer, så de sjekkes for seg
-            local okFuses, _, brokenFuses = pcall(fuseNeeds, info)
-            if okFuses and brokenFuses > 0 then return skip(brokenFuses .. " fuses not 100%") end
+            local okFuses, _, brokenFuses, fuseDetail = pcall(fuseNeeds, info)
+            if okFuses and brokenFuses > 0 then
+                local okSw, why = pcall(swapFuses, info, short)
+                if not okSw then return skip("fuse swap error: " .. tostring(why)) end
+                if why then return skip(brokenFuses .. " fuses not 100% (" .. fuseDetail .. "): " .. why) end
+                okFuses, _, brokenFuses, fuseDetail = pcall(fuseNeeds, info)
+                if okFuses and brokenFuses > 0 then return skip(brokenFuses .. " fuses still not 100% (" .. fuseDetail .. ")") end
+            end
             if not okFuses and not fuseReadWarned then
                 fuseReadWarned = true
                 log("AUTO kunne ikke lese sikringene: " .. tostring(brokenFuses == nil and _ or brokenFuses))
