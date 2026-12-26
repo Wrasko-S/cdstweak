@@ -32,11 +32,13 @@ local Config = {
     TekstVenstre            = false,  -- true = venstre kant, false = høyre kant (kan endres i menyen)
     TekstHoydeProsent       = 5,      -- 0 = øverst på skjermen, 50 = midten (kan endres i menyen)
     TekstAvstandKant        = 30.0,   -- avstand fra kanten
+
+    SjekkOppdatering        = true,   -- se etter ny versjon på GitHub når spillet starter (false = aldri)
 }
 
 ------------------------------------------------------------------
 local MOD_NAME = "Wrasko Tweaks"
-local VERSION = "0.32"
+local VERSION = "0.33"
 local TAG = "[CDSTweaks] "
 local function log(msg) print(TAG .. tostring(msg) .. "\n") end
 
@@ -153,6 +155,69 @@ end
 
 local menu = { open = false, index = 1, render = nil } -- fylles ut nederst i filen
 
+------------------------------------------------------------------
+-- OPPDATERINGSSJEKK
+-- Ved oppstart henter curl (følger med Windows) siste publiserte release fra GitHub til en fil i TEMP.
+-- "start /b" gjør at spillet ikke venter på nettet; filen leses av en løkke på spilltråden.
+-- Pre-releases og utkast teller ikke, så bare versjoner som er lagt ut ordentlig varsles.
+------------------------------------------------------------------
+local update = { file = nil, deadline = 0, newer = nil, showUntil = nil, done = true }
+
+local function versionNumbers(s)
+    local t = {}
+    for n in tostring(s):gmatch("%d+") do t[#t + 1] = tonumber(n) end
+    return t
+end
+
+local function isNewer(a, b) -- er a nyere enn b?
+    local x, y = versionNumbers(a), versionNumbers(b)
+    for i = 1, math.max(#x, #y) do
+        local p, q = x[i] or 0, y[i] or 0
+        if p ~= q then return p > q end
+    end
+    return false
+end
+
+local function startUpdateCheck()
+    if not Config.SjekkOppdatering then return end
+    local tmp = os.getenv("TEMP") or os.getenv("TMP")
+    if not tmp then log("Oppdateringssjekk: fant ikke TEMP-mappen"); return end
+    update.file = tmp .. "\\WraskoTweaks_latest.json"
+    os.remove(update.file)
+    local cmd = string.format('start "" /b curl.exe -s -m 15 -o "%s" https://api.github.com/repos/Wrasko-S/cdstweak/releases/latest', update.file)
+    local ok, err = pcall(os.execute, cmd)
+    if not ok then log("Oppdateringssjekk: kunne ikke starte curl: " .. tostring(err)); return end
+    update.deadline = os.time() + 30
+    update.done = false
+    log("Oppdateringssjekk startet")
+end
+
+local function pollUpdateCheck()
+    if update.done then return end
+    local f = io.open(update.file, "r")
+    local body = f and f:read("a")
+    if f then f:close() end
+    local tag = body and body:match('"tag_name"%s*:%s*"([^"]+)"')
+    if tag then
+        update.done = true
+        os.remove(update.file)
+        if isNewer(tag, VERSION) then
+            update.newer = tag:gsub("^[vV]", "")
+            log("Oppdateringssjekk: ny versjon " .. tag .. " finnes (har v" .. VERSION .. ")")
+        else
+            log("Oppdateringssjekk: siste versjon er " .. tag .. ", ingenting nytt")
+        end
+    elseif body and body:match('"message"%s*:%s*"[^"]+"') then -- f.eks. "Not Found" når ingen release er publisert
+        update.done = true
+        os.remove(update.file)
+        log("Oppdateringssjekk: GitHub svarte " .. body:match('"message"%s*:%s*"([^"]+)"'))
+    elseif os.time() > update.deadline then
+        update.done = true
+        os.remove(update.file)
+        log("Oppdateringssjekk: fikk ikke svar fra GitHub (" .. (body and #body or 0) .. " byte)")
+    end
+end
+
 local function updateHud()
     if hud.hidden and not menu.open then
         if hudIsOurs() then hud.widget:SetVisibility(2) end
@@ -170,6 +235,14 @@ local function updateHud()
     else
         line = string.format("● %s v%s", MOD_NAME, VERSION)
         r, g, b = 0.3, 1.0, 0.3
+    end
+    if update.newer then
+        -- Står i hovedmenyen og så 1 minutt etter at en lagring er lastet (kundesystemet finnes bare i spillet)
+        if not update.showUntil then
+            local cs = FindFirstOf("CustomerSystem_C")
+            if cs and cs:IsValid() then update.showUntil = now + 60 end
+        end
+        if not update.showUntil or now < update.showUntil then line = line .. "\nUpdate available: v" .. update.newer end
     end
     if hud.flash and now < hud.flashUntil then
         line = line .. "\n" .. hud.flash
@@ -553,6 +626,7 @@ end)
 
 every(1000, "HUD-løkke", function()
     pcall(applyCustomers)
+    pcall(pollUpdateCheck)
     if bonanzaUntil ~= 0 and os.time() >= bonanzaUntil then bonanzaUntil = 0; flash("Sales boost finished.", 6) end
     safeUpdateHud()
 end)
@@ -2841,7 +2915,8 @@ local menuRows = {
 }
 
 menu.render = function()
-    local out = { "=== " .. MOD_NAME .. " v" .. VERSION .. " ===   (K closes)" }
+    local out = { "=== " .. MOD_NAME .. " v" .. VERSION .. " ===   (K closes)" ..
+        (update.newer and ("   Update available: v" .. update.newer) or "") }
     for i, row in ipairs(menuRows) do
         local sel = (i == menu.index)
         out[#out + 1] = (sel and "> " or "   ") .. row.label .. ":  " ..
@@ -2925,5 +3000,7 @@ menuKey(Key.UP_ARROW,    function() menu.index = (menu.index - 2) % #menuRows + 
 menuKey(Key.DOWN_ARROW,  function() menu.index = menu.index % #menuRows + 1 end)
 menuKey(Key.LEFT_ARROW,  function() menuChange(-1) end)
 menuKey(Key.RIGHT_ARROW, function() menuChange(1) end)
+
+startUpdateCheck()
 
 log(MOD_NAME .. " v" .. VERSION .. " lastet. K = meny, F6 = statuslinje, Num 1 = salgsbonanza, F8 = skrot lasset, F9/F10 = dump.")

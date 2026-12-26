@@ -135,6 +135,10 @@ Most menu choices are saved in `Scripts\settings.txt`. They replace the defaults
 `Scripts\main.lua`. Delete `settings.txt` while the game is closed to reset them. The sales
 boost and the status text's on/off state are not saved. The code comments and most log messages are in Norwegian.
 
+**Update check:** when the game starts, the mod asks GitHub for the newest published version. If there is a
+newer one, "Update available" is shown under the status text for one minute after a save is loaded, and in the
+menu header. Nothing is downloaded. To turn it off, set `SjekkOppdatering = false` at the top of `Scripts\main.lua`.
+
 ## Troubleshooting
 
 - **The game won't start: "CreateProcess() returned 11c7":** Windows has blocked one of UE4SS's files
